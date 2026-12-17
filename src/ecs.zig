@@ -8,6 +8,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const cprint = std.fmt.comptimePrint;
 const json_codec = @import("json_codec.zig");
+const relationships = @import("relationships.zig");
+const entity_refs = @import("entity_refs.zig");
 
 pub const AppDesc = @import("root.zig").AppDesc;
 
@@ -117,22 +119,6 @@ pub const Entity = enum(u64) {
     };
 };
 
-pub const Parent = struct {
-    entity: Entity = .placeholder,
-};
-
-pub const Children = struct {
-    items: std.ArrayList(Entity) = .empty,
-
-    pub fn slice(self: *const Children) []const Entity {
-        return self.items.items;
-    }
-
-    pub fn deinit(self: *Children, gpa: std.mem.Allocator) void {
-        self.items.deinit(gpa);
-    }
-};
-
 // ------------------------------------------------------------------------------
 
 /// The core ECS struct. Owner of everything
@@ -153,6 +139,9 @@ pub fn App(comptime desc: AppDesc) type {
         systems: SystemRegistry = .{},
         commands: CommandRegistry = .{},
         hooks: HookRegistry(desc) = .{},
+        relations: relationships.Registry = .{},
+        stable_entities: entity_refs.StableEntities = .{},
+        editor_components: std.ArrayList(EditorComponent) = .empty,
         world_tick: u32 = 0,
         io: std.Io,
         // ---------------------------------------
@@ -194,6 +183,9 @@ pub fn App(comptime desc: AppDesc) type {
 
             self.entities.unused.deinit(gpa);
             self.commands.queue.deinit(gpa);
+            self.relations.deinit(gpa);
+            self.stable_entities.deinit(gpa);
+            self.editor_components.deinit(gpa);
             self.components.releaseAllComponentRegistryMemory(gpa);
             self.resources.deinit(gpa);
             self.systems.releaseAllSystemRegistryMemory(gpa);
@@ -229,6 +221,7 @@ pub fn App(comptime desc: AppDesc) type {
         /// run any system right now, pass any *const fn ptr.
         /// does not allow for `local access`
         pub fn runInstant(self: *World, system_fn: anytype) !void {
+            defer self.world_tick +%= 1;
             const FnType = @typeInfo(@TypeOf(system_fn)).pointer.child;
             const info = @typeInfo(FnType);
 
@@ -301,6 +294,119 @@ pub fn App(comptime desc: AppDesc) type {
         /// get a resource by type
         pub fn getResource(self: *const World, comptime R: type) EcsError!*R {
             return self.resources.get(R) orelse return EcsError.ResourceNotFound;
+        }
+
+        /// Edges are unordered and detached when either endpoint despawns. Mutate only at a sync point.
+        pub fn addRelation(self: *World, comptime R: type, source: Entity, target: Entity) EcsError!void {
+            if (!self.isValid(source) or !self.isValid(target)) return EcsError.EntityNotFound;
+            const store = try self.relations.getOrCreate(self.memtator.world(), R);
+            try store.add(self.memtator.world(), source, target);
+        }
+
+        pub fn removeRelation(self: *World, comptime R: type, source: Entity, target: Entity) bool {
+            const store = self.relations.get(R) orelse return false;
+            return store.remove(source, target);
+        }
+
+        /// The returned store and its iterators are read-only and invalidated by relation mutation.
+        pub fn relationStore(self: *const World, comptime R: type) ?*const relationships.Store(R) {
+            return self.relations.get(R);
+        }
+
+        pub fn bindStableId(self: *World, entity: Entity, id: entity_refs.StableId) EcsError!void {
+            if (!self.isValid(entity)) return EcsError.EntityNotFound;
+            try self.stable_entities.bind(self.memtator.world(), entity, id);
+        }
+
+        pub fn unbindStableId(self: *World, entity: Entity) void {
+            self.stable_entities.unbind(entity);
+        }
+
+        pub fn resolveStableId(self: *const World, id: entity_refs.StableId) ?Entity {
+            return self.stable_entities.by_id.get(id);
+        }
+
+        pub fn stableId(self: *const World, entity: Entity) ?entity_refs.StableId {
+            return self.stable_entities.by_entity.get(entity);
+        }
+
+        pub const EditorComponent = struct {
+            name: []const u8,
+            hash: u32,
+            size: usize,
+            add: *const fn (*World, Entity) EcsError!void,
+            remove: *const fn (*World, Entity) EcsError!void,
+            read: *const fn (*World, Entity) ?*const anyopaque,
+            write: *const fn (*World, Entity) ?*anyopaque,
+        };
+
+        /// Register a component for runtime discovery. Structural edits are queued; pointers expire on structural edits.
+        pub fn registerEditorComponent(self: *World, comptime C: type, comptime name: []const u8, comptime default: C) EcsError!void {
+            for (self.editor_components.items) |entry| {
+                if (entry.hash == hashType(C) or std.mem.eql(u8, entry.name, name)) return error.DuplicateEditorComponent;
+            }
+            _ = self.components.component_flags.getFlag(C);
+            try self.editor_components.append(self.memtator.world(), .{
+                .name = name,
+                .hash = hashType(C),
+                .size = @sizeOf(C),
+                .add = (struct {
+                    fn run(world: *World, entity: Entity) EcsError!void {
+                        if (!world.isValid(entity)) return EcsError.EntityNotFound;
+                        if (world.components.getSingle(entity, C) != null) return error.ComponentAlreadyExists;
+                        const command = world.getCommands();
+                        const ptr = try command.frame_gpa.create(Entity);
+                        ptr.* = entity;
+                        try command.add(.{
+                            .ptr = ptr,
+                            .run = (struct {
+                                fn execute(ctx: *anyopaque, w: *World) EcsError!void {
+                                    const ent: *Entity = @ptrCast(@alignCast(ctx));
+                                    if (!w.isValid(ent.*)) return EcsError.EntityNotFound;
+                                    if (w.components.getSingle(ent.*, C) != null) return error.ComponentAlreadyExists;
+                                    const insert = try insertCommand(w.memtator.frame(), ent.*, default);
+                                    try insert.run(insert.ptr, w);
+                                }
+                            }).execute,
+                        });
+                    }
+                }).run,
+                .remove = (struct {
+                    fn run(world: *World, entity: Entity) EcsError!void {
+                        if (!world.isValid(entity)) return EcsError.EntityNotFound;
+                        if (world.components.getSingle(entity, C) == null) return EcsError.ComponentNotFound;
+                        const command = world.getCommands();
+                        const ptr = try command.frame_gpa.create(Entity);
+                        ptr.* = entity;
+                        try command.add(.{
+                            .ptr = ptr,
+                            .run = (struct {
+                                fn execute(ctx: *anyopaque, w: *World) EcsError!void {
+                                    const ent: *Entity = @ptrCast(@alignCast(ctx));
+                                    if (!w.isValid(ent.*)) return EcsError.EntityNotFound;
+                                    if (w.components.getSingle(ent.*, C) == null) return EcsError.ComponentNotFound;
+                                    const remove = try removeCommand(w.memtator.frame(), ent.*, C);
+                                    try remove.run(remove.ptr, w);
+                                }
+                            }).execute,
+                        });
+                    }
+                }).run,
+                .read = (struct {
+                    fn run(world: *World, entity: Entity) ?*const anyopaque {
+                        return world.components.getSingle(entity, C);
+                    }
+                }).run,
+                .write = (struct {
+                    fn run(world: *World, entity: Entity) ?*anyopaque {
+                        return world.components.getSingleAndUpdate(world.world_tick, entity, C);
+                    }
+                }).run,
+            });
+        }
+
+        pub fn editorComponents(self: *const World) []const EditorComponent {
+            return self.editor_components.items;
         }
 
         /// get a resource by type
@@ -594,6 +700,7 @@ pub fn App(comptime desc: AppDesc) type {
         /// not thread safe. Should be called between schedules
         pub fn flushCommands(self: *World) void {
             self.commands.runAllUnsafe(self);
+            self.world_tick +%= 1;
         }
 
         fn runDespawnHooks(self: *World, ent: Entity) EcsError!void {
@@ -612,47 +719,12 @@ pub fn App(comptime desc: AppDesc) type {
 
         }
 
-        fn despawn_with_children(self: *World, ent: Entity) EcsError!void {
-
-            try self.runDespawnHooks(ent);
-
-            if (self.components.getSingle(ent, Children)) |children| {
-                for (children.items.items) |child| {
-                    try self.despawn_with_children(child);
-                }
-                children.deinit(self.memtator.world());
-                children.items = .empty;
-            }
-
-            try self.components.despawn(self.memtator.world(), ent);
-        }
-
-        fn despawn(self: *World, ent: Entity, include_children: bool) EcsError!void {
+        fn despawn(self: *World, ent: Entity) EcsError!void {
             if (!self.isValid(ent)) return;
-            // remove from parent children
-            if (self.components.getSingle(ent, Parent)) |parent| {
-                if (self.components.getSingle(parent.entity, Children)) |children| {
-                    var index: ?usize = null;
-                    for (children.items.items, 0..) |child, i| {
-                        if (child == ent) index = i;
-                    }
-                    if (index) |i| _ = children.items.swapRemove(i);
-                }
-            }
-
-            if (include_children) {
-                try self.despawn_with_children(ent);
-            } else {
-                try self.runDespawnHooks(ent);
-
-                if (self.components.getSingle(ent, Children)) |children| {
-                    for (children.items.items) |child_entity| {
-                        try self.components.remove(self.memtator.world(), child_entity, Parent);
-                    }
-                }
-
-                try self.components.despawn(self.memtator.world(), ent);
-            }
+            try self.runDespawnHooks(ent);
+            try self.components.despawn(self.memtator.world(), ent);
+            self.relations.removeEntity(ent);
+            self.stable_entities.unbind(ent);
             try self.entities.unused.append(self.memtator.world(), ent);
         }
 
@@ -686,7 +758,7 @@ pub fn App(comptime desc: AppDesc) type {
         /// occupying the same slot first.
         pub fn claimEntityId(self: *World, entity: Entity) EcsError!void {
             if (self.liveEntityWithId(entity.id())) |live_entity| {
-                try self.despawn(live_entity, true);
+                try self.despawn(live_entity);
             }
 
             self.entities.entity_mutex.lockUncancelable(self.io);
@@ -752,8 +824,9 @@ pub fn App(comptime desc: AppDesc) type {
                         .value = switch (@typeInfo(@TypeOf(backingInt))) {
                             .int => |info| if (info.signedness == .signed)
                                 @bitCast(@as(i32, backingInt))
-                                else @intCast(backingInt),
-                            else => unreachable
+                            else
+                                @intCast(backingInt),
+                            else => unreachable,
                         },
                     };
                 }
@@ -926,6 +999,7 @@ pub fn App(comptime desc: AppDesc) type {
                     .access = access,
                     .condition = condition_fn,
                     .debug = try gpa.dupe(u8, fn_name),
+                    .last_run_tick = app.world_tick -% 0x7fffffff,
                     .run = (struct {
                         fn run(ptr: *anyopaque, world: *World, locals: *LocalRegistry(desc.FlagInt), last_run_tick: u32) EcsError!void {
                             @setEvalBranchQuota(6400);
@@ -939,14 +1013,18 @@ pub fn App(comptime desc: AppDesc) type {
 
                                 if (@hasDecl(PT, "fromLocal")) {
                                     var ret = try PT.fromLocal(world, locals);
-                                    if (@hasDecl(PT, "setWorldTick")) ret.setWorldTick(last_run_tick);
+                                    if (@hasDecl(PT, "setLastRunTick")) {
+                                        ret.setLastRunTick(last_run_tick);
+                                    } else if (@hasDecl(PT, "setWorldTick")) ret.setWorldTick(last_run_tick);
                                     @field(sys_args, cprint("{d}", .{i})) = ret;
                                     continue;
                                 }
 
                                 if (@hasDecl(PT, "fromWorld")) {
                                     var ret = try PT.fromWorld(world);
-                                    if (@hasDecl(PT, "setWorldTick")) ret.setWorldTick(last_run_tick);
+                                    if (@hasDecl(PT, "setLastRunTick")) {
+                                        ret.setLastRunTick(last_run_tick);
+                                    } else if (@hasDecl(PT, "setWorldTick")) ret.setWorldTick(last_run_tick);
                                     @field(sys_args, cprint("{d}", .{i})) = ret;
                                     continue;
                                 }
@@ -961,17 +1039,20 @@ pub fn App(comptime desc: AppDesc) type {
                                     .@"struct" => |str| {
                                         var compound: PT = undefined;
                                         inline for (str.field_names, str.field_types) |f_name, f_type| {
-
                                             if (@hasDecl(f_type, "fromLocal")) {
                                                 var ret = try f_type.fromLocal(world, locals);
-                                                if (@hasDecl(f_type, "setWorldTick")) ret.setWorldTick(last_run_tick);
+                                                if (@hasDecl(f_type, "setLastRunTick")) {
+                                                    ret.setLastRunTick(last_run_tick);
+                                                } else if (@hasDecl(f_type, "setWorldTick")) ret.setWorldTick(last_run_tick);
                                                 @field(compound, f_name) = ret;
                                                 continue;
                                             }
 
                                             if (@hasDecl(f_type, "fromWorld")) {
                                                 var ret = try f_type.fromWorld(world);
-                                                if (@hasDecl(f_type, "setWorldTick")) ret.setWorldTick(last_run_tick);
+                                                if (@hasDecl(f_type, "setLastRunTick")) {
+                                                    ret.setLastRunTick(last_run_tick);
+                                                } else if (@hasDecl(f_type, "setWorldTick")) ret.setWorldTick(last_run_tick);
                                                 @field(compound, f_name) = ret;
                                                 continue;
                                             }
@@ -1132,6 +1213,7 @@ pub fn App(comptime desc: AppDesc) type {
                         const locals = self.locals.getPtr(id).?;
 
                         executeSystem(sys, locals, world, 0);
+                        world.world_tick +%= 1;
 
                         if (dep_graph.getPtr(id)) |deps| {
                             for (deps.items) |dep_id| {
@@ -1242,6 +1324,7 @@ pub fn App(comptime desc: AppDesc) type {
                         std.Io.Group.async(&group, world.io, executeSystem, .{ sys, locals, world, i });
                     }
                     try group.await(world.io);
+                    world.world_tick +%= 1;
                 }
 
                 const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
@@ -1252,14 +1335,15 @@ pub fn App(comptime desc: AppDesc) type {
             fn executeSystem(sys: *OpaqueSystem, locals: *LocalRegistry(desc.FlagInt), world: *World, batch_id: usize) void {
                 const start = std.Io.Clock.Timestamp.now(world.io, .awake);
 
-                sys.run(sys.ptr, world, locals, sys.last_run_tick) catch |err| {
+                if (sys.run(sys.ptr, world, locals, sys.last_run_tick)) |_| {
+                    sys.last_run_tick = world.world_tick;
+                } else |err| {
                     std.log.scoped(.knoedel).warn("system failed with: `{any}` @`{s}`", .{ err, sys.debug });
-                };
+                }
 
                 const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
                 sys.run_time_ns = total; // @divTrunc(sys.run_time_ns + total, 2);
                 sys.batch_id = batch_id;
-                sys.last_run_tick = world.world_tick;
             }
         };
 
@@ -1395,7 +1479,6 @@ pub fn App(comptime desc: AppDesc) type {
             }
 
             /// spawn something new
-            /// any tuple in the bundle is spawned as a child
             pub fn spawn(self: *const Self, bundle: anytype) EcsError!Entity {
                 const entity = self.world.nextEntityId();
                 const cmd = try insertCommand(self.frame_gpa, entity, bundle);
@@ -1414,16 +1497,40 @@ pub fn App(comptime desc: AppDesc) type {
                 try self.reg.add(self.world.io, self.world_gpa, cmd);
             }
 
-            /// despawns an entity with children recursive
+            /// despawns an entity
             pub fn despawn(self: *const Self, entity: Entity) EcsError!void {
-                const cmd = try despawnCommand(self.frame_gpa, entity, true);
+                const cmd = try despawnCommand(self.frame_gpa, entity);
                 try self.reg.add(self.world.io, self.world_gpa, cmd);
             }
 
-            /// despawns an entity and unlink their children without despawning them
-            pub fn despawnUnlink(self: *const Self, entity: Entity) EcsError!void {
-                const cmd = try despawnCommand(self.frame_gpa, entity, false);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
+            pub fn addRelation(self: *const Self, comptime R: type, source: Entity, target: Entity) EcsError!void {
+                const Args = struct { source: Entity, target: Entity };
+                const args = try self.frame_gpa.create(Args);
+                args.* = .{ .source = source, .target = target };
+                try self.reg.add(self.world.io, self.world_gpa, .{
+                    .ptr = args,
+                    .run = (struct {
+                        fn run(ptr: *anyopaque, world: *World) EcsError!void {
+                            const a: *Args = @ptrCast(@alignCast(ptr));
+                            try world.addRelation(R, a.source, a.target);
+                        }
+                    }).run,
+                });
+            }
+
+            pub fn removeRelation(self: *const Self, comptime R: type, source: Entity, target: Entity) EcsError!void {
+                const Args = struct { source: Entity, target: Entity };
+                const args = try self.frame_gpa.create(Args);
+                args.* = .{ .source = source, .target = target };
+                try self.reg.add(self.world.io, self.world_gpa, .{
+                    .ptr = args,
+                    .run = (struct {
+                        fn run(ptr: *anyopaque, world: *World) EcsError!void {
+                            const a: *Args = @ptrCast(@alignCast(ptr));
+                            _ = world.removeRelation(R, a.source, a.target);
+                        }
+                    }).run,
+                });
             }
 
             /// remove one or many components from entity
@@ -1479,16 +1586,6 @@ pub fn App(comptime desc: AppDesc) type {
                 try self.reg.add(self.world.io, self.world_gpa, cmd);
             }
 
-            pub fn addChild(self: *const Self, parent: Entity, child: Entity) EcsError!void {
-                const cmd = try addChildCommand(self.frame_gpa, parent, child);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
-            }
-
-            pub fn removeChild(self: *const Self, parent: Entity, child: Entity) EcsError!void {
-                const cmd = try removeChildCommand(self.frame_gpa, parent, child);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
-            }
-
             pub fn fromWorld(world: *World) EcsError!Self {
                 return Self{
                     .reg = &world.commands,
@@ -1538,69 +1635,6 @@ pub fn App(comptime desc: AppDesc) type {
             };
         }
 
-        fn addChildCommand(allocator: std.mem.Allocator, parent: Entity, child: Entity) EcsError!Command {
-            const Args = struct {
-                parent: Entity,
-                child: Entity,
-            };
-
-            var arg_ptr = try allocator.create(Args);
-            arg_ptr.parent = parent;
-            arg_ptr.child = child;
-
-            return Command{
-                .ptr = arg_ptr,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const gpa = world.memtator.world();
-                        const args: *Args = @ptrCast(@alignCast(ctx));
-
-                        if (world.components.getSingleAndUpdate(world.world_tick, args.parent, Children)) |c| {
-                            try c.items.append(gpa, args.child);
-                        } else {
-                            var c = Children{};
-                            try c.items.append(gpa, args.child);
-                            try world.components.add(gpa, world.world_tick, args.parent, c);
-                        }
-
-                        try world.components.add(gpa, world.world_tick, args.child, Parent{ .entity = args.parent });
-                    }
-                }).run,
-            };
-        }
-
-        fn removeChildCommand(allocator: std.mem.Allocator, parent: Entity, child: Entity) EcsError!Command {
-            const Args = struct {
-                parent: Entity,
-                child: Entity,
-            };
-
-            var arg_ptr = try allocator.create(Args);
-            arg_ptr.parent = parent;
-            arg_ptr.child = child;
-
-            return Command{
-                .ptr = arg_ptr,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const gpa = world.memtator.world();
-                        const args: *Args = @ptrCast(@alignCast(ctx));
-
-                        const remov_cmd = try removeCommand(gpa, args.child, Parent);
-                        try remov_cmd.run(remov_cmd.ptr, world);
-
-                        if (world.components.getSingleAndUpdate(world.world_tick, args.parent, Children)) |children| {
-                            var index: ?usize = null;
-                            for (children.items.items, 0..) |c, i| {
-                                if (c == args.child) index = i;
-                            }
-                            if (index) |i| _ = children.items.swapRemove(i);
-                        }
-                    }
-                }).run,
-            };
-        }
-
         fn insertResourceCommand(allocator: std.mem.Allocator, res: anytype) EcsError!Command {
             const ResourceType = @TypeOf(res);
             const ptr = try allocator.create(ResourceType);
@@ -1617,7 +1651,7 @@ pub fn App(comptime desc: AppDesc) type {
             };
         }
 
-        fn despawnCommand(allocator: std.mem.Allocator, entity: Entity, comptime with_children: bool) EcsError!Command {
+        fn despawnCommand(allocator: std.mem.Allocator, entity: Entity) EcsError!Command {
             const ptr = try allocator.create(Entity);
             ptr.* = entity;
 
@@ -1626,7 +1660,7 @@ pub fn App(comptime desc: AppDesc) type {
                 .run = (struct {
                     fn run(ctx: *anyopaque, world: *World) EcsError!void {
                         const ent: *Entity = @ptrCast(@alignCast(ctx));
-                        try world.despawn(ent.*, with_children);
+                        try world.despawn(ent.*);
                     }
                 }).run,
             };
@@ -1737,7 +1771,10 @@ pub fn App(comptime desc: AppDesc) type {
         }
 
         fn insertCommand(allocator: std.mem.Allocator, entity: Entity, bundle: anytype) EcsError!Command {
-            if (@typeInfo(@TypeOf(bundle)) != .@"struct") @compileError("a bundle must be a tuple struct of components");
+            switch (@typeInfo(@TypeOf(bundle))) {
+                .@"struct", .@"enum", .@"union" => {},
+                else => @compileError("a component must be a struct, enum, union, or tuple of components"),
+            }
 
             const ArgType = @TypeOf(bundle);
             const Args = struct {
@@ -1753,7 +1790,6 @@ pub fn App(comptime desc: AppDesc) type {
                 .ptr = arg_ptr,
                 .run = (struct {
                     fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const gpa = world.memtator.world();
                         const args: *Args = @ptrCast(@alignCast(ctx));
 
                         if (!isTuple(ArgType)) {
@@ -1766,6 +1802,9 @@ pub fn App(comptime desc: AppDesc) type {
 
                             const flag = world.components.component_flags.getFlag(@TypeOf(bundle));
                             try world.hooks.runAddedHook(flag, &args.bundle, args.ent, world);
+                            if (@hasDecl(ArgType, "Required")) {
+                                try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, ArgType.Required);
+                            }
                             try world.components.add(world.memtator.world(), world.world_tick, args.ent, args.bundle);
                             return;
                         }
@@ -1780,49 +1819,31 @@ pub fn App(comptime desc: AppDesc) type {
                                 else => @compileError("component in bundle must be of type struct/enum/union, `" ++ @typeName(CompType) ++ "` given"),
                             }
 
-                            // ---------------------
-                            // spawn children
-                            if (isTuple(CompType)) {
-                                const child_ent = world.nextEntityId();
-                                const cmp = try insertCommand(world.memtator.frame(), child_ent, comp);
-                                try cmp.run(cmp.ptr, world);
+                            if (comptime isTuple(CompType)) @compileError("nested component bundles are not supported");
 
-                                if (world.components.getSingle(args.ent, Children)) |c| {
-                                    try c.items.append(gpa, child_ent);
-                                } else {
-                                    var c = Children{};
-                                    try c.items.append(gpa, child_ent);
-                                    try world.components.add(world.memtator.world(), world.world_tick, args.ent, c);
-                                }
-
-                                try world.components.add(world.memtator.world(), world.world_tick, child_ent, Parent{ .entity = args.ent });
-                            } else {
-
-                                // hooks
-                                const info = @typeInfo(ArgType);
-                                if (!info.@"struct".field_attrs[i].@"comptime") {
-                                    const flag = world.components.component_flags.getFlag(CompType);
-                                    try world.hooks.runAddedHook(flag, &args.bundle[i], args.ent, world);
-                                }
-
-                                // required comps
-                                if (@hasDecl(CompType, "Required")) {
-                                    inline for (CompType.Required) |req| {
-                                        const ReqType = @TypeOf(req);
-                                        const ReqInfo = @typeInfo(ReqType);
-
-                                        switch (ReqInfo) {
-                                            .@"struct" => {},
-                                            .@"enum" => {},
-                                            .@"union" => {},
-                                            else => |ty| @compileError("Required Component must be struct or enum, found " ++ @tagName(ty)),
-                                        }
-                                    }
-
-                                    try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, CompType.Required);
-                                }
+                            // hooks
+                            const info = @typeInfo(ArgType);
+                            if (!info.@"struct".field_attrs[i].@"comptime") {
+                                const flag = world.components.component_flags.getFlag(CompType);
+                                try world.hooks.runAddedHook(flag, &args.bundle[i], args.ent, world);
                             }
-                            // ---------------------
+
+                            // required comps
+                            if (@hasDecl(CompType, "Required")) {
+                                inline for (CompType.Required) |req| {
+                                    const ReqType = @TypeOf(req);
+                                    const ReqInfo = @typeInfo(ReqType);
+
+                                    switch (ReqInfo) {
+                                        .@"struct" => {},
+                                        .@"enum" => {},
+                                        .@"union" => {},
+                                        else => |ty| @compileError("Required Component must be struct or enum, found " ++ @tagName(ty)),
+                                    }
+                                }
+
+                                try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, CompType.Required);
+                            }
                         }
 
                         try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, args.bundle);
@@ -2676,18 +2697,10 @@ pub fn ArchType(FlagInt: type) type {
         pub fn remove(self: *Self, gpa: std.mem.Allocator, entity: Entity) !void {
             const removed_index = self.entity_lookup.fetchSwapRemove(entity) orelse return EcsError.EntityNotFound;
             assert(removed_index.value < self.len);
-            self.destroyOwnedChildrenAtRow(gpa, removed_index.value);
-            try self.swapRemoveRowPreservingOwned(gpa, removed_index.value);
+            try self.swapRemoveRow(gpa, removed_index.value);
         }
 
-        fn destroyOwnedChildrenAtRow(self: *Self, gpa: std.mem.Allocator, row_index: usize) void {
-            const children_meta = self.getMetaByHash(hashType(Children)) orelse return;
-            const component_offset = children_meta.offset + children_meta.size * row_index;
-            const children_ptr: *Children = @ptrCast(@alignCast(self.bytes[component_offset .. component_offset + children_meta.size]));
-            children_ptr.items.deinit(gpa);
-        }
-
-        fn swapRemoveRowPreservingOwned(self: *Self, gpa: std.mem.Allocator, removed_index: usize) !void {
+        fn swapRemoveRow(self: *Self, gpa: std.mem.Allocator, removed_index: usize) !void {
             assert(self.len > 0);
             assert(removed_index < self.len);
             defer self.len -= 1;
@@ -2697,20 +2710,16 @@ pub fn ArchType(FlagInt: type) type {
             for (self.columns.items) |*meta| {
                 self.swapRemoveComp(removed_index, meta);
             }
-            self.neutralizeStaleOwnedChildrenAtRow(self.len - 1);
             try self.entity_lookup.put(gpa, moved_entity, removed_index);
         }
 
-        fn neutralizeStaleOwnedChildrenAtRow(self: *Self, stale_row_index: usize) void {
-            const children_meta = self.getMetaByHash(hashType(Children)) orelse return;
-            const component_offset = children_meta.offset + children_meta.size * stale_row_index;
-            const children_ptr: *Children = @ptrCast(@alignCast(self.bytes[component_offset .. component_offset + children_meta.size]));
-            children_ptr.* = .{};
+        pub fn put(self: *Self, gpa: std.mem.Allocator, flags: *HeapFlagSet(FlagInt), tick: u32, entity: Entity, bundle: anytype) !void {
+            const existing = if (self.entity_lookup.contains(entity)) self.mask else HeapFlagSet(FlagInt).Set.empty;
+            return self.putPreserving(gpa, flags, tick, entity, bundle, existing);
         }
 
-        pub fn put(self: *Self, gpa: std.mem.Allocator, flags: *HeapFlagSet(FlagInt), tick: u32, entity: Entity, bundle: anytype) !void {
+        fn putPreserving(self: *Self, gpa: std.mem.Allocator, flags: *HeapFlagSet(FlagInt), tick: u32, entity: Entity, bundle: anytype, existing: HeapFlagSet(FlagInt).Set) !void {
             var row_is_new = false;
-            var wrote_owned_children_for_rollback = false;
             const index: usize = blk: {
                 const res = try self.entity_lookup.getOrPut(gpa, entity);
                 if (res.found_existing) break :blk res.value_ptr.*;
@@ -2726,9 +2735,6 @@ pub fn ArchType(FlagInt: type) type {
                 break :blk res.value_ptr.*;
             };
             errdefer if (row_is_new) {
-                if (wrote_owned_children_for_rollback) {
-                    self.destroyOwnedChildrenAtRow(gpa, index);
-                }
                 self.len -= 1;
                 _ = self.entity_lookup.swapRemove(entity);
             };
@@ -2736,17 +2742,11 @@ pub fn ArchType(FlagInt: type) type {
             assert(self.capacity > index);
 
             inline for (bundle) |comp| {
-                if (isTuple(@TypeOf(comp))) continue;
+                if (comptime isTuple(@TypeOf(comp))) @compileError("nested component bundles are not supported");
                 const flag = flags.getFlag(@TypeOf(comp));
                 const meta = self.getMeta(flag).?;
-                if (!row_is_new and @TypeOf(comp) == Children) {
-                    const old_ptr: *Children = @ptrCast(@alignCast(self.getSingleRaw(index, meta)));
-                    old_ptr.items.deinit(gpa);
-                }
-                self.putRaw(tick, tick, index, meta, std.mem.asBytes(&comp));
-                if (@TypeOf(comp) == Children) {
-                    wrote_owned_children_for_rollback = true;
-                }
+                const added = if (existing.contains(flag)) self.getTickInfo(index, meta).added else tick;
+                self.putRaw(added, tick, index, meta, std.mem.asBytes(&comp));
             }
         }
 
@@ -2763,6 +2763,10 @@ pub fn ArchType(FlagInt: type) type {
         }
 
         pub inline fn putSingle(self: *Self, gpa: std.mem.Allocator, flags: *HeapFlagSet(FlagInt), tick: u32, entity: Entity, comp: anytype) EcsError!void {
+            return self.putSingleImpl(gpa, flags, tick, entity, comp, self.entity_lookup.contains(entity));
+        }
+
+        inline fn putSingleImpl(self: *Self, gpa: std.mem.Allocator, flags: *HeapFlagSet(FlagInt), tick: u32, entity: Entity, comp: anytype, preserve_added: bool) EcsError!void {
             const index = self.entity_lookup.get(entity) orelse blk: {
                 if (self.len >= self.capacity) {
                     try self.setCapacity(gpa, flags, @max(self.chunk_size, self.capacity * 2));
@@ -2773,12 +2777,9 @@ pub fn ArchType(FlagInt: type) type {
 
             const flag = flags.getFlag(@TypeOf(comp));
             const meta = self.getMeta(flag).?;
-            // if (already_present and @TypeOf(comp) == Children) {
-            //     const old_ptr: *Children = @ptrCast(@alignCast(self.getSingleRaw(index, meta)));
-            //     old_ptr.items.deinit(gpa);
-            // }
             const bytes: []const u8 = @alignCast(std.mem.asBytes(&comp));
-            self.putRaw(tick, tick, index, meta, bytes);
+            const added = if (preserve_added) self.getTickInfo(index, meta).added else tick;
+            self.putRaw(added, tick, index, meta, bytes);
         }
 
         pub inline fn putEntity(self: *Self, gpa: std.mem.Allocator, entity: Entity) EcsError!usize {
@@ -2879,23 +2880,18 @@ pub fn ArchType(FlagInt: type) type {
             errdefer _ = dst.entity_lookup.swapRemove(entity);
             errdefer dst.len -= 1;
             var skipped_count: u32 = 0;
-            var skipped_is_owned_children = false;
             for (self.columns.items) |*meta| {
                 const data = self.getSingleRawConst(src_index, meta);
                 const info = self.getTickInfo(src_index, meta);
                 const dst_meta = dst.getMeta(meta.flag) orelse {
                     skipped_count += 1;
-                    if (meta.hash == hashType(Children)) skipped_is_owned_children = true;
                     continue;
                 };
                 dst.putRaw(info.added, info.changed, dst_index, dst_meta, data);
             }
             assert(skipped_count < 2);
-            if (skipped_is_owned_children) {
-                self.destroyOwnedChildrenAtRow(gpa, src_index);
-            }
             _ = self.entity_lookup.swapRemove(entity);
-            try self.swapRemoveRowPreservingOwned(gpa, src_index);
+            try self.swapRemoveRow(gpa, src_index);
         }
 
         inline fn swapRemoveComp(self: *Self, index: usize, meta: *ColMeta) void {
@@ -3139,16 +3135,6 @@ pub fn ArchType(FlagInt: type) type {
         }
 
         pub fn releaseAllArchTableMemory(self: *Self, gpa: std.mem.Allocator) void {
-            for (self.columns.items) |*column_meta| {
-                if (column_meta.hash == hashType(Children)) {
-                    var row_index: usize = 0;
-                    while (row_index < self.len) : (row_index += 1) {
-                        const component_offset = column_meta.offset + column_meta.size * row_index;
-                        const children_ptr: *Children = @ptrCast(@alignCast(self.bytes[component_offset .. component_offset + column_meta.size]));
-                        children_ptr.items.deinit(gpa);
-                    }
-                }
-            }
             if (self.capacity > 0) {
                 gpa.rawFree(self.bytes, self.allocated_table_alignment, @returnAddress());
             }
@@ -3232,7 +3218,7 @@ fn ComponentRegistry(FlagInt: type) type {
                     entity,
                     &self.archtypes.items[new_arch_id.value_ptr.*],
                 );
-                try self.archtypes.items[new_arch_id.value_ptr.*].putSingle(allocator, &self.component_flags, tick, entity, comp);
+                try self.archtypes.items[new_arch_id.value_ptr.*].putSingleImpl(allocator, &self.component_flags, tick, entity, comp, false);
             } else {
                 try self.archtypes.items[new_arch_id.value_ptr.*].put(allocator, &self.component_flags, tick, entity, .{comp});
             }
@@ -3249,11 +3235,8 @@ fn ComponentRegistry(FlagInt: type) type {
                 const arch = &self.archtypes.items[current_arch_id.?];
                 const meta = arch.getMeta(flag).?;
                 const index = arch.entity_lookup.get(entity) orelse return EcsError.EntityNotFound;
-                if (meta.hash == hashType(Children)) {
-                    const old_children: *Children = @ptrCast(@alignCast(arch.getSingleRaw(index, meta)));
-                    old_children.items.deinit(allocator);
-                }
-                arch.putRaw(tick, tick, index, meta, bytes);
+                const added = arch.getTickInfo(index, meta).added;
+                arch.putRaw(added, tick, index, meta, bytes);
                 return;
             }
 
@@ -3306,7 +3289,7 @@ fn ComponentRegistry(FlagInt: type) type {
             const old_mask = mask;
             inline for (bundle) |comp| {
                 const CompType = @TypeOf(comp);
-                if (isTuple(CompType)) continue;
+                if (comptime isTuple(CompType)) @compileError("nested component bundles are not supported");
 
                 const flag = self.component_flags.getFlag(CompType);
                 mask.insert(flag);
@@ -3330,7 +3313,7 @@ fn ComponentRegistry(FlagInt: type) type {
 
                 inline for (bundle) |comp| {
                     const CompType = @TypeOf(comp);
-                    if (isTuple(CompType)) continue;
+                    if (comptime isTuple(CompType)) @compileError("nested component bundles are not supported");
 
                     const flag = self.component_flags.getFlag(CompType);
                     try self.archtypes.items[next_arch_id.value_ptr.*].addComp(allocator, &self.component_flags, flag);
@@ -3348,7 +3331,7 @@ fn ComponentRegistry(FlagInt: type) type {
                 );
             }
 
-            try self.archtypes.items[next_arch_id.value_ptr.*].put(allocator, &self.component_flags, tick, entity, bundle);
+            try self.archtypes.items[next_arch_id.value_ptr.*].putPreserving(allocator, &self.component_flags, tick, entity, bundle, old_mask);
             _ = try self.entity_lookup.put(allocator, entity, next_arch_id.value_ptr.*);
         }
 
@@ -3503,12 +3486,15 @@ pub fn QueryIter(comptime FlagInt: type, comptime Q: type, comptime filter: *con
         const ArchResult = if (ArchOnly) *Arch else ArchScope(FlagInt);
 
         flags: *HeapFlagSet(FlagInt),
+        access_sets: *const [filter.BranchCount()]AccessSet(FlagInt),
         arch_iter: ArchSopeIter(FlagInt, ArchOnly),
         current_arch: ?ArchResult = null,
         offset: usize = 0,
         world_tick: u32,
+        last_run_tick: u32,
         cached_metas: [meta_count]?*const Arch.ColMeta = undefined,
         cached_tick_metas: [tick_meta_count]?*const Arch.ColMeta = undefined,
+        cached_branches: [branch_ticks.len]bool = undefined,
 
         pub fn next(self: *Self) ?Q {
             while (true) {
@@ -3521,7 +3507,7 @@ pub fn QueryIter(comptime FlagInt: type, comptime Q: type, comptime filter: *con
                     }
 
                     if (!ArchOnly) {
-                        if (!passesTickFilterCached(entry.arch, entry.set_id, self.world_tick, self.offset, &self.cached_tick_metas)) {
+                        if (!passesTickFilterCached(entry.arch, self.world_tick, self.last_run_tick, self.offset, &self.cached_tick_metas, &self.cached_branches)) {
                             self.offset += 1;
                             continue;
                         }
@@ -3548,7 +3534,8 @@ pub fn QueryIter(comptime FlagInt: type, comptime Q: type, comptime filter: *con
 
         fn resolveTickMetas(self: *Self, arch: *Arch) void {
             comptime var idx: usize = 0;
-            inline for (branch_ticks) |branch| {
+            inline for (branch_ticks, 0..) |branch, i| {
+                self.cached_branches[i] = self.access_sets[i].matches(arch.mask);
                 inline for (branch.added) |hash| {
                     self.cached_tick_metas[idx] = arch.getMetaByHash(hash);
                     idx += 1;
@@ -3571,24 +3558,28 @@ pub fn QueryIter(comptime FlagInt: type, comptime Q: type, comptime filter: *con
             break :blk offsets;
         };
 
-        inline fn passesTickFilterCached(arch: *Arch, set_id: u32, tick: u32, index: usize, tick_metas: *const [tick_meta_count]?*const Arch.ColMeta) bool {
+        inline fn passesTickFilterCached(arch: *Arch, tick: u32, last_tick: u32, index: usize, tick_metas: *const [tick_meta_count]?*const Arch.ColMeta, branches: *const [branch_ticks.len]bool) bool {
+            const elapsed = @min(tick -% last_tick, 0x7fffffff);
             inline for (branch_ticks, 0..) |branch, i| {
-                if (set_id == i) {
+                if (branches[i]) {
                     const base = branch_offsets[i];
+                    var passes = true;
                     inline for (0..branch.added.len) |j| {
-                        const meta = tick_metas[base + j] orelse return true;
-                        const info = arch.getTickInfo(index, meta);
-                        if (info.added < tick) return false;
+                        if (tick_metas[base + j]) |meta| {
+                            const info = arch.getTickInfo(index, meta);
+                            if (@min(tick -% info.added, 0x7fffffff) >= elapsed) passes = false;
+                        } else passes = false;
                     }
                     inline for (0..branch.changed.len) |j| {
-                        const meta = tick_metas[base + branch.added.len + j] orelse return true;
-                        const info = arch.getTickInfo(index, meta);
-                        if (info.changed < tick -| 1) return false;
+                        if (tick_metas[base + branch.added.len + j]) |meta| {
+                            const info = arch.getTickInfo(index, meta);
+                            if (@min(tick -% info.changed, 0x7fffffff) >= elapsed) passes = false;
+                        } else passes = false;
                     }
-                    return true;
+                    if (passes) return true;
                 }
             }
-            return true;
+            return false;
         }
 
         pub fn reset(self: *Self) void {
@@ -3652,6 +3643,7 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
         state: *QueryState(desc.FlagInt, QueryStruct, filter),
         reg: *ComponentRegistry(desc.FlagInt),
         world_tick: u32,
+        last_run_tick: u32,
 
         pub fn addAccess(world: *App(desc), access: *Access(desc.FlagInt)) void {
             const flags = &world.components.component_flags;
@@ -3682,7 +3674,9 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
         pub fn iter(self: *const Self) QueryIter(desc.FlagInt, QueryStruct, &filter) {
             return QueryIter(desc.FlagInt, QueryStruct, &filter){
                 .flags = &self.reg.component_flags,
+                .access_sets = &self.state.access_sets,
                 .world_tick = self.world_tick,
+                .last_run_tick = self.last_run_tick,
                 .arch_iter = ArchSopeIter(desc.FlagInt, filter.IsArchOnly()){
                     .matched_archtypes = self.state.matched_archtypes.items,
                     .reg = self.reg.archtypes.items,
@@ -3697,24 +3691,21 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
 
         pub fn contains(self: *const Self, entity: Entity) bool {
             const arch_id = self.reg.entity_lookup.get(entity) orelse return false;
+            const arch = &self.reg.archtypes.items[arch_id];
+            const index = arch.entity_lookup.get(entity) orelse return false;
+            var iterator = self.iter();
             for (self.state.matched_archtypes.items) |*en| {
-                if (en.arch_id == arch_id) return true;
+                if (en.arch_id != arch_id) continue;
+                if (comptime filter.IsArchOnly()) return true;
+                iterator.resolveTickMetas(arch);
+                if (@TypeOf(iterator).passesTickFilterCached(arch, self.world_tick, self.last_run_tick, index, &iterator.cached_tick_metas, &iterator.cached_branches)) return true;
             }
             return false;
         }
 
         pub fn get(self: *const Self, entity: Entity) EcsError!QueryStruct {
             const arch_id = self.reg.entity_lookup.get(entity) orelse return EcsError.EntityNotFound;
-
-            var found = false;
-            for (self.state.matched_archtypes.items) |*en| {
-                if (en.arch_id == arch_id) {
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found) return error.EntityNotFound;
+            if (!self.contains(entity)) return EcsError.EntityNotFound;
 
             const arch = &self.reg.archtypes.items[arch_id];
             const index = arch.entity_lookup.get(entity).?;
@@ -3725,6 +3716,11 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
         /// total entity count for query
         pub fn count(self: *const Self) usize {
             var c: usize = 0;
+            if (comptime !filter.IsArchOnly()) {
+                var iterator = self.iter();
+                while (iterator.next() != null) c += 1;
+                return c;
+            }
             for (self.state.matched_archtypes.items) |entry| {
                 c += self.reg.archtypes.items[entry.arch_id].len;
             }
@@ -3733,6 +3729,11 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
 
         pub fn setWorldTick(self: *Self, tick: u32) void {
             self.world_tick = tick;
+        }
+
+        /// Select changes newer than this consumer's last observed tick.
+        pub fn setLastRunTick(self: *Self, tick: u32) void {
+            self.last_run_tick = tick;
         }
 
         pub fn fromLocal(world: *App(desc), locals: *ResourceRegistry(desc.FlagInt)) EcsError!Self {
@@ -3755,6 +3756,7 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
             return Self{
                 .reg = &world.components,
                 .world_tick = world.world_tick,
+                .last_run_tick = world.world_tick -% 2,
                 .state = state,
             };
         }
@@ -3774,6 +3776,7 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
             return Self{
                 .reg = &world.components,
                 .world_tick = world.world_tick,
+                .last_run_tick = world.world_tick -% 2,
                 .state = state,
             };
         }

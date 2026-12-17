@@ -17,7 +17,6 @@ Heavily inspired by the rust ECS `Bevy`.
 - Component hooks and Bevy's 'Required Component' equivalent
 - Event and State extension
 - Archtype based storage
-- Children Parent relations
 - Manual control
 - Can run inside a dylib (re-add plugins after reload). Enables hot reloading!
 
@@ -81,9 +80,58 @@ pub fn main(init: std.process.Init) !void{
 }
 ```
 
+## Relationships and entity references
+
+Relationships are typed, unordered edge stores separate from component archetypes. A relation defaults to many targets
+per source; declare `pub const cardinality = kn.RelationshipCardinality.one` for an exclusive target. Adding an
+exclusive edge replaces the old target. Both endpoints must be live, including their generations. Removing an entity
+detaches its incoming and outgoing edges; cascading deletion, rejection, and ordered siblings are not implemented.
+
+```zig
+const Targeting = struct {};
+const Owner = struct { pub const cardinality = kn.RelationshipCardinality.one; };
+
+try app.addRelation(Owner, child, parent);           // immediate, at a sync point
+try app.getCommands().addRelation(Targeting, a, b); // deferred until command flush
+if (app.relationStore(Owner)) |owners| {
+    const parent_or_null = owners.target(child);
+    var children = owners.sources(parent);
+    while (children.next()) |entity| {
+        _ = entity;
+    }
+    _ = parent_or_null;
+}
+```
+
+Duplicate edges are no-ops; removals are idempotent. Edge lookup and unordered edits use hash indexes, and traversal
+is proportional to the number of matching edges. Edits are amortized constant time; occasional index compaction is
+linear. Mutating a relation invalidates its iterators. Deferred failures are logged by the existing command flush;
+immediate operations return errors. Immediate relation and registry operations must run between schedules, not
+concurrently with readers or structural changes.
+
+`kn.StableId` is a caller-assigned 128-bit identifier. `bindStableId`, `resolveStableId`, `stableId`, and
+`unbindStableId` maintain unique live bindings; despawn removes a binding. `kn.EntityRemap` maps full generational
+handles during load or clone. The application owns ID generation, persistence, remapping component fields, and
+cross-scene policy; these APIs do not change a scene format or automatically serialize references.
+
+## Change tracking and editor components
+
+`Added(T)` and `Changed(T)` track each system's last successful run. A mutable pointer does not mark a change by
+itself: call `iterator.changed(T)`, or use `components.getSingleAndUpdate(world.world_tick, entity, T)` when writing
+outside an iterator. Directly constructed queries default to the current and previous tick; use `setLastRunTick` to
+provide an independent cursor. Tick comparison handles wrapping as long as a consumer runs at least once per
+`0x7fffffff` tick advances. Component replacement marks changed without resetting its original added tick.
+`world_tick` advances at command flushes and between serial systems or parallel batches; it is not a frame counter.
+
+For editor discovery, register a type with `app.registerEditorComponent(T, "Name", default_value)` and enumerate
+`app.editorComponents()`. Each entry supplies queued add/remove operations and type-erased read/write access. `write`
+marks the component changed. Defaults must be safe to copy for each new component, and structural edits invalidate
+component pointers. The registry does not provide widgets or serialization; applications still own those policies.
+
 ## Plugin example
 
-All mentioned components are not part of Knödel. Only `Parent` and `Children` are provided.
+All mentioned components are application-defined.
+Bundles are flat; nested bundles are rejected. Despawning removes only the named entity.
 
 ```zig
 // game_start.zig file
@@ -136,10 +184,6 @@ fn spawn_player(
         Transform{},
         PlayerControlled{},
         Sprite.load("player.png"),
-        .{ // tuples = spawn new entity as child
-            Transform{},
-            Sprite.load("gun.png"),
-        }
     });
 
     // mutate some system local state.
@@ -312,14 +356,13 @@ Job pool Arg does what it sounds like. A simple pool to further
 balance load on your available threads.
 
 ```zig
-pub fn propagate_global_transform(
+pub fn update_positions(
     jobs: kn.Jobs,
-    roots: kn.QueryF(struct { entity: kn.Entity, t: *const Transform }, .Without(kn.Parent)),
-    query: kn.Query(struct { t: *const Transform, gt: *GlobalTransform, children: ?*kn.Children }),
+    query: kn.Query(struct { transform: *Transform, velocity: *const Velocity }),
 ) !void{
-    var it = roots.iter();
+    var it = query.iter();
     var group: std.Io.Group = .init;
-    while(it.next()) |entity| try jobs.go(&group, propagate_tree, .{entity, query});
+    while(it.next()) |row| try jobs.go(&group, update_position, .{row.transform, row.velocity});
     group.await(jobs.io) catch |err| {
         // Handle errors such as error.Canceled here
     };

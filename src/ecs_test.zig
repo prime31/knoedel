@@ -11,6 +11,359 @@ fn testIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
+test "typed relationship indexes and endpoint lifecycle" {
+    const One = struct {
+        pub const cardinality = @import("relationships.zig").Cardinality.one;
+    };
+    const Many = struct {};
+    const Marker = struct {};
+    const app = App(.{});
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    const commands = world.getCommands();
+    const a = try commands.spawn(.{Marker{}});
+    const b = try commands.spawn(.{Marker{}});
+    const c = try commands.spawn(.{Marker{}});
+    world.flushCommands();
+
+    try world.addRelation(One, a, b);
+    try world.addRelation(One, a, c);
+    const one = world.relationStore(One).?;
+    try expect(one.target(a).? == c);
+    var old_sources = one.sources(b);
+    try expect(old_sources.next() == null);
+    var sources = one.sources(c);
+    try expect(sources.next().? == a and sources.next() == null);
+
+    try commands.addRelation(Many, a, b);
+    try commands.addRelation(Many, a, c);
+    try commands.addRelation(Many, a, b);
+    try expect(world.relationStore(Many) == null);
+    world.flushCommands();
+    const many = world.relationStore(Many).?;
+    try expect(many.contains(a, b) and many.contains(a, c));
+    var targets = many.targets(a);
+    var count: usize = 0;
+    while (targets.next()) |_| count += 1;
+    try expect(count == 2);
+
+    try commands.removeRelation(Many, a, b);
+    world.flushCommands();
+    try expect(!many.contains(a, b) and many.contains(a, c));
+    try commands.despawn(c);
+    world.flushCommands();
+    try expect(one.target(a) == null and !many.contains(a, c));
+    const replacement = try commands.spawn(.{Marker{}});
+    world.flushCommands();
+    try expect(replacement.id() == c.id() and replacement.gen() != c.gen());
+    try std.testing.expectError(error.EntityNotFound, world.addRelation(Many, a, c));
+    try world.addRelation(Many, a, replacement);
+    try commands.despawn(a);
+    world.flushCommands();
+    var remaining = many.sources(replacement);
+    try expect(remaining.next() == null);
+}
+
+test "failed relationship replacement leaves the old edge intact" {
+    const One = struct {
+        pub const cardinality = @import("relationships.zig").Cardinality.one;
+    };
+    const Store = @import("relationships.zig").Store(One);
+    const scenario = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var store: Store = .{};
+            defer store.deinit(allocator);
+            const a = Entity.new(1);
+            const b = Entity.new(2);
+            const c = Entity.new(3);
+            try store.add(allocator, a, b);
+            for (0..5) |i| {
+                try store.add(allocator, Entity.new(@intCast(i + 4)), Entity.new(@intCast(i + 20)));
+            }
+            store.add(allocator, a, c) catch |err| {
+                try expect(store.target(a).? == b);
+                try expect(store.contains(a, b) and !store.contains(a, c));
+                return err;
+            };
+            try expect(store.target(a).? == c and !store.contains(a, b));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, scenario.run, .{});
+}
+
+test "relationship indexes remain consistent after repeated churn" {
+    const One = struct {
+        pub const cardinality = @import("relationships.zig").Cardinality.one;
+    };
+    const Store = @import("relationships.zig").Store(One);
+    var store: Store = .{};
+    defer store.deinit(std.testing.allocator);
+    var expected: [128]Entity = undefined;
+    for (0..4096) |i| {
+        const source = Entity.new(@intCast(i % expected.len + 1));
+        const target = Entity.new(@intCast((i * 13 + i / expected.len) % expected.len + 1));
+        try store.add(std.testing.allocator, source, target);
+        expected[i % expected.len] = target;
+    }
+    for (expected, 0..) |target, i| {
+        const source = Entity.new(@intCast(i + 1));
+        try expect(store.target(source).? == target and store.contains(source, target));
+        var matches: usize = 0;
+        var sources = store.sources(target);
+        while (sources.next()) |found| {
+            if (found == source) matches += 1;
+        }
+        try expect(matches == 1);
+    }
+    for (0..expected.len) |i| store.removeEntity(Entity.new(@intCast(i + 1)));
+    try expect(store.pairs.count() == 0 and store.source_heads.count() == 0 and store.target_heads.count() == 0);
+}
+
+test "many-target relationships unlink all indexes including self edges" {
+    const Many = struct {};
+    const Store = @import("relationships.zig").Store(Many);
+    var store: Store = .{};
+    defer store.deinit(std.testing.allocator);
+    for (1..33) |i| {
+        for (1..17) |j| try store.add(std.testing.allocator, Entity.new(@intCast(i)), Entity.new(@intCast(j)));
+    }
+    for (1..33) |i| {
+        for (1..17) |j| {
+            if ((i + j) % 2 == 0) try expect(store.remove(Entity.new(@intCast(i)), Entity.new(@intCast(j))));
+        }
+    }
+    for (1..17) |i| {
+        const target = Entity.new(@intCast(i));
+        var sources = store.sources(target);
+        var count: usize = 0;
+        while (sources.next()) |source| {
+            try expect((source.id() + i) % 2 == 1 and store.contains(source, target));
+            count += 1;
+        }
+        try expect(count == 16);
+    }
+    try store.add(std.testing.allocator, Entity.new(1), Entity.new(1));
+    for (1..33) |i| store.removeEntity(Entity.new(@intCast(i)));
+    try expect(store.pairs.count() == 0 and store.source_heads.count() == 0 and store.target_heads.count() == 0);
+}
+
+test "stable identities and entity remapping preserve generations" {
+    const refs = @import("entity_refs.zig");
+    const Marker = struct {};
+    const app = App(.{});
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    const commands = world.getCommands();
+    const a = try commands.spawn(.{Marker{}});
+    const b = try commands.spawn(.{Marker{}});
+    world.flushCommands();
+    const id: refs.StableId = @fromBackingInt(@intCast(42));
+    try world.bindStableId(a, id);
+    try world.bindStableId(a, id);
+    try expect(world.resolveStableId(id).? == a and world.stableId(a).? == id);
+    try std.testing.expectError(error.DuplicateStableId, world.bindStableId(b, id));
+    try std.testing.expectError(error.EntityAlreadyHasStableId, world.bindStableId(a, @fromBackingInt(@intCast(43))));
+
+    var remap: refs.EntityRemap = .{};
+    defer remap.deinit(std.testing.allocator);
+    try remap.put(std.testing.allocator, a, b);
+    try std.testing.expectError(error.DuplicateEntityMapping, remap.put(std.testing.allocator, a, a));
+    try commands.despawn(a);
+    world.flushCommands();
+    try expect(world.resolveStableId(id) == null);
+    const replacement = try commands.spawn(.{Marker{}});
+    world.flushCommands();
+    try expect(replacement.id() == a.id() and replacement.gen() != a.gen());
+    try expect(try remap.require(a) == b);
+    try std.testing.expectError(error.EntityMappingNotFound, remap.require(replacement));
+    try std.testing.expectError(error.EntityNotFound, world.bindStableId(a, id));
+    try world.bindStableId(replacement, id);
+    try expect(world.resolveStableId(id).? == replacement);
+}
+
+test "change tracking uses independent consumers and preserves added ticks" {
+    const Value = struct { n: u32 };
+    const Tag = struct {};
+    const Counts = struct { fast: u32 = 0, slow: u32 = 0 };
+    const app = App(.{});
+    const Changed = app.QueryF(struct { value: *const Value }, .Changed(Value));
+    const observers = struct {
+        fn fast(q: Changed, counts: app.ResMut(Counts)) EcsError!void {
+            var it = q.iter();
+            while (it.next()) |_| counts.inner.fast += 1;
+        }
+        fn slow(q: Changed, counts: app.ResMut(Counts), _: app.Alloc) EcsError!void {
+            var it = q.iter();
+            while (it.next()) |_| counts.inner.slow += 1;
+        }
+    };
+    const Schedule = enum { fast, slow };
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    try world.addResource(Counts{});
+    try world.addSystem(Schedule.fast, &observers.fast);
+    try world.addSystem(Schedule.slow, &observers.slow);
+    const entity = try world.getCommands().spawn(.{Value{ .n = 1 }});
+    world.flushCommands();
+    world.run(Schedule.fast);
+    world.run(Schedule.fast);
+    try expect((try world.resource(Counts)).fast == 1);
+    const before = world.world_tick;
+    try world.components.addBundle(world.memtator.world(), world.world_tick, entity, .{ Value{ .n = 2 }, Tag{} });
+    const Added = app.QueryF(struct { value: *const Value }, .Added(Value));
+    var added = try Added.fromWorld(world);
+    added.setLastRunTick(before -% 1);
+    try expect(added.count() == 0 and !added.contains(entity));
+    try std.testing.expectError(error.EntityNotFound, added.get(entity));
+    var changed = try Changed.fromWorld(world);
+    changed.setLastRunTick(before -% 1);
+    try expect(changed.count() == 1 and changed.contains(entity));
+    _ = try changed.get(entity);
+    const Either = app.QueryF(struct { entity: Entity }, .Or(.Added(Value), .With(Tag)));
+    var either = try Either.fromWorld(world);
+    either.setLastRunTick(before -% 1);
+    try expect(either.count() == 1 and either.contains(entity));
+    world.run(Schedule.fast);
+    world.run(Schedule.slow);
+    world.run(Schedule.slow);
+    const counts = try world.resource(Counts);
+    try expect(counts.fast == 2 and counts.slow == 1);
+    world.components.getSingleAndUpdate(world.world_tick, entity, Value).?.n = 3;
+    world.run(Schedule.fast);
+    world.run(Schedule.slow);
+    try expect(counts.fast == 3 and counts.slow == 2);
+}
+
+test "change tracking handles tick wrap" {
+    const Value = struct { n: u32 };
+    const app = App(.{});
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    world.world_tick = std.math.maxInt(u32) - 1;
+    const entity = world.nextEntityId();
+    try world.components.add(world.memtator.world(), world.world_tick, entity, Value{ .n = 1 });
+    const last = world.world_tick;
+    world.world_tick +%= 2;
+    world.components.getSingleAndUpdate(world.world_tick, entity, Value).?.n = 2;
+    const Changed = app.QueryF(struct { value: *const Value }, .Changed(Value));
+    var query = try Changed.fromWorld(world);
+    query.setLastRunTick(last);
+    try expect(query.count() == 1 and query.contains(entity));
+}
+
+test "changes after an observer remain visible on its next run" {
+    const Value = struct { n: u32 };
+    const State = struct { observations: u32 = 0, wrote: bool = false };
+    const app = App(.{});
+    const Observer = app.QueryF(struct { value: *const Value }, .Changed(Value));
+    const Writer = app.Query(struct { value: *Value });
+    const systems = struct {
+        fn observe(q: Observer, state: app.ResMut(State)) EcsError!void {
+            var it = q.iter();
+            while (it.next()) |_| state.inner.observations += 1;
+        }
+        fn write(q: Writer, state: app.ResMut(State)) EcsError!void {
+            if (state.inner.wrote) return;
+            var it = q.iter();
+            while (it.next()) |row| {
+                row.value.n += 1;
+                it.changed(Value);
+            }
+            state.inner.wrote = true;
+        }
+    };
+    const Schedule = enum { update };
+    for ([_]bool{ false, true }) |parallel| {
+        const world = try app.init(std.testing.allocator, testIo());
+        defer world.deinit();
+        try world.addResource(State{});
+        _ = try world.getCommands().spawn(.{Value{ .n = 1 }});
+        world.flushCommands();
+        try world.addSystem(Schedule.update, &systems.observe);
+        try world.addSystem(Schedule.update, &systems.write);
+        if (parallel) {
+            try world.systems.runPar(Schedule.update, world);
+            try world.systems.runPar(Schedule.update, world);
+            try world.systems.runPar(Schedule.update, world);
+        } else {
+            try world.systems.run(Schedule.update, world);
+            try world.systems.run(Schedule.update, world);
+            try world.systems.run(Schedule.update, world);
+        }
+        try expect((try world.resource(State)).observations == 2);
+    }
+}
+
+test "editor component registry queues lifecycle-aware edits" {
+    const Marker = struct {};
+    const Mode = enum { idle, active };
+    const Dependency = struct {};
+    const Value = struct {
+        n: u32 = 7,
+        pub const Required = .{Dependency{}};
+    };
+    const HookCount = struct { added: u32 = 0, removed: u32 = 0 };
+    const app = App(.{});
+    const hooks = struct {
+        fn added(_: *Value, _: Entity, world: *app) EcsError!void {
+            (try world.resource(HookCount)).added += 1;
+        }
+        fn removed(_: *Value, _: Entity, world: *app) EcsError!void {
+            (try world.resource(HookCount)).removed += 1;
+        }
+    };
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    try world.addResource(HookCount{});
+    try world.addOnAddHook(Value, &hooks.added);
+    try world.addOnRemoveHook(Value, &hooks.removed);
+    try world.registerEditorComponent(Value, "Value", .{ .n = 9 });
+    try world.registerEditorComponent(Mode, "Mode", .active);
+    try std.testing.expectError(error.DuplicateEditorComponent, world.registerEditorComponent(Value, "Other", .{}));
+    const component = world.editorComponents()[0];
+    const entity = try world.getCommands().spawn(.{Marker{}});
+    world.flushCommands();
+    const mode = world.editorComponents()[1];
+    try mode.add(world, entity);
+    try component.add(world, entity);
+    try expect(component.read(world, entity) == null);
+    world.flushCommands();
+    const value: *const Value = @ptrCast(@alignCast(component.read(world, entity).?));
+    try expect(value.n == 9 and (try world.resource(HookCount)).added == 1);
+    const mode_value: *const Mode = @ptrCast(@alignCast(mode.read(world, entity).?));
+    try expect(mode_value.* == .active);
+    try expect(world.components.getSingle(entity, Dependency) != null);
+    try std.testing.expectError(error.ComponentAlreadyExists, component.add(world, entity));
+    const previous = world.world_tick -% 1;
+    const mutable: *Value = @ptrCast(@alignCast(component.write(world, entity).?));
+    mutable.n = 11;
+    const Changed = app.QueryF(struct { value: *const Value }, .Changed(Value));
+    var changed = try Changed.fromWorld(world);
+    changed.setLastRunTick(previous);
+    try expect(changed.contains(entity));
+    try component.remove(world, entity);
+    world.flushCommands();
+    try expect(component.read(world, entity) == null and (try world.resource(HookCount)).removed == 1);
+    try std.testing.expectError(error.ComponentNotFound, component.remove(world, entity));
+    try world.getCommands().despawn(entity);
+    try component.add(world, entity);
+    const queued = world.commands.queue.items;
+    try queued[0].run(queued[0].ptr, world);
+    try std.testing.expectError(error.EntityNotFound, queued[1].run(queued[1].ptr, world));
+    world.commands.queue.clearRetainingCapacity();
+    try expect(!world.isValid(entity));
+    const next = try world.getCommands().spawn(.{Marker{}});
+    world.flushCommands();
+    try component.add(world, next);
+    world.flushCommands();
+    try component.remove(world, next);
+    try component.remove(world, next);
+    const removals = world.commands.queue.items;
+    try removals[0].run(removals[0].ptr, world);
+    try std.testing.expectError(error.ComponentNotFound, removals[1].run(removals[1].ptr, world));
+    world.commands.queue.clearRetainingCapacity();
+}
+
 // -------------------------------------
 // tests
 test "ecs" {
@@ -242,50 +595,21 @@ test "test_resource" {
     try std.testing.expect(world.resource(MissingRes) == EcsError.ResourceNotFound);
 }
 
-test "children_despawn" {
-    const Foo = struct { a: u32 = 0 };
-    const Bar = struct { b: u32 = 1 };
-    const Biz = struct { c: u32 = 2 };
-
+test "despawn removes only the requested entity" {
+    const Foo = struct { n: u32 };
     const app = App(.{});
     var world = try app.init(std.testing.allocator, testIo());
     defer world.deinit();
-    const gpa = world.memtator.world();
-
     const cmd = world.getCommands();
-
-    var list: std.ArrayList(Entity) = .empty;
-    defer list.deinit(gpa);
-
-    for (0..500) |_| {
-        const ent = try cmd.spawn(.{
-            Bar{},
-            Biz{},
-            .{
-                Foo{},
-                Bar{},
-                Biz{},
-            },
-        });
-
-        try list.append(gpa, ent);
-    }
-
+    const first = try cmd.spawn(.{Foo{ .n = 1 }});
+    const second = try cmd.spawn(.{Foo{ .n = 2 }});
     world.update();
-
-    for (list.items) |ent| {
-        try cmd.despawn(ent);
-    }
-
+    try cmd.despawn(first);
     world.update();
-
-    const q = try app.Query(struct { foo: *const Foo }).fromWorld(world);
-    var it = q.iter();
-    while (it.next()) |en| {
-        std.debug.print("THIS SHOULD NOT HAPPEN {any}\n", .{en});
-    }
-
-    try expect(world.entityCount() == 0);
+    try expect(!world.isValid(first));
+    try expect(world.isValid(second));
+    try expect(world.components.getSingle(second, Foo).?.n == 2);
+    try expect(world.entityCount() == 1);
 }
 
 test "claimEntityId despawns existing slot generation" {
@@ -314,35 +638,37 @@ test "claimEntityId despawns existing slot generation" {
     try expect(world.entityCount() == 1);
 }
 
-test "despawn tolerates stale child ids" {
+test "despawn ignores a stale entity after its slot is reused" {
+    const Foo = struct { n: u32 };
     const app = App(.{});
     var world = try app.init(std.testing.allocator, testIo());
     defer world.deinit();
-
-    const parent = world.nextEntityId();
-    var children = e.Children{};
-    try children.items.append(world.memtator.world(), Entity.new(999));
-    try world.components.add(world.memtator.world(), 0, parent, children);
-
     const cmd = world.getCommands();
-    try cmd.despawn(parent);
+    const original = try cmd.spawn(.{Foo{ .n = 1 }});
     world.update();
-
-    try expect(world.entityCount() == 0);
+    try cmd.despawn(original);
+    world.update();
+    const replacement = try cmd.spawn(.{Foo{ .n = 2 }});
+    world.update();
+    try expect(original.id() == replacement.id());
+    try expect(original.gen() != replacement.gen());
+    try cmd.despawn(original);
+    world.update();
+    try expect(world.isValid(replacement));
+    try expect(world.components.getSingle(replacement, Foo).?.n == 2);
 }
 
-test "world.deinit(), despawn and despawnUnlink run OnDespawn hooks" {
+test "world.deinit and despawn run OnDespawn hooks" {
     const app = App(.{});
     var world = try app.init(std.testing.allocator, testIo());
     const cmd = world.getCommands();
-    // world.deinit is last because of the test 
+    // world.deinit is last because of the test
 
     const Counters = struct {
         pub var appends: usize = 0;
         pub var despawnHook_calls: usize = 0;
     };
 
-    const Foo = struct {};
     const TestComponent = struct {
         data: std.ArrayList(u8) = .empty,
     };
@@ -358,7 +684,7 @@ test "world.deinit(), despawn and despawnUnlink run OnDespawn hooks" {
         }
     }.run;
 
-    const query = app.Query(struct {comp: *TestComponent});
+    const query = app.Query(struct { comp: *TestComponent });
     const sys = struct {
         fn run(alloc: app.Alloc, q: query) !void {
             var it = q.iter();
@@ -373,55 +699,28 @@ test "world.deinit(), despawn and despawnUnlink run OnDespawn hooks" {
     try world.addSystem(Schedule.update, &sys);
     try world.addOnDespawnHook(TestComponent, &on_despawn);
 
-    // Entity to despawn via cmd.despawnUnlink
-    //
-    // 2 entities here: parent + child
-    const ent_unlink = try cmd.spawn(.{
-        TestComponent{},
-        .{
-            Foo{},
-            TestComponent{}
-        }
-    });
-
-    // Entity to despawn via cmd.despawn
-    //
-    // 2 entities here: parent + child
-    const parent = try cmd.spawn(.{
-        TestComponent{},
-        .{ TestComponent{} },
-    });
-
+    const first = try cmd.spawn(.{TestComponent{}});
+    _ = try cmd.spawn(.{TestComponent{}});
     world.update();
 
-    const expected_ents = 4;
-    const expected_appends = 4;
-
-    const expected_despawns_parent = 2;
-    const expected_despawns_unlink = expected_despawns_parent + 1;
-
-    // Includes dangling child despawn
-    const expected_despawns_final = expected_despawns_unlink + 1;
+    const expected_ents = 2;
+    const expected_appends = 2;
 
     try expect(world.entityCount() == expected_ents);
     world.run(Schedule.update);
     world.update();
     try expect(Counters.appends == expected_appends);
 
-    try cmd.despawn(parent);
+    try cmd.despawn(first);
     world.update();
-    try expect(Counters.despawnHook_calls == expected_despawns_parent);
-
-    try cmd.despawnUnlink(ent_unlink);
-    world.update();
-    try expect(Counters.despawnHook_calls == expected_despawns_unlink);
+    try expect(Counters.despawnHook_calls == 1);
 
     // World.deinit must run onDespawn hooks to prevent memory leak
     world.deinit();
 
     // Final checks
     try expect(Counters.appends == expected_appends);
-    try expect(Counters.despawnHook_calls == expected_despawns_final);
+    try expect(Counters.despawnHook_calls == 2);
 }
 
 test "temporary queries allocate match state from frame arena" {
@@ -802,6 +1101,9 @@ test "full archetype overwrites retain storage and failed growth leaves no row" 
     try std.testing.expectEqual(@as(usize, 64), world.entityCount());
     try std.testing.expectEqual(@as(u32, 5), world.components.getSingle(first, Value).?.n);
     try std.testing.expectEqual(@as(u32, 2), world.components.getSingle(first, Other).?.n);
+    const value_meta = arch.getMetaByHash(e.hashType(Value)).?;
+    const value_tick = arch.getTickInfo(arch.entity_lookup.get(first).?, value_meta);
+    try expect(value_tick.added == 1 and value_tick.changed == 4);
 
     // Fail the table allocation after the row lookup succeeds.
     try arch.entity_lookup.ensureUnusedCapacity(gpa, 1);

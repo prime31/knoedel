@@ -1,6 +1,8 @@
 pub const ecs = @import("ecs.zig");
 pub const ev = @import("events.zig");
 pub const st = @import("state.zig");
+pub const relationships = @import("relationships.zig");
+pub const entity_refs = @import("entity_refs.zig");
 
 pub const MB: usize = 1024 * 1000;
 pub const GB: usize = MB * 1000;
@@ -22,6 +24,9 @@ pub fn Knoedel(cfg: AppDesc) type {
         pub const GB = ecs.GB;
         pub const App = ecs.App(cfg);
         pub const Entity = ecs.Entity;
+        pub const StableId = entity_refs.StableId;
+        pub const EntityRemap = entity_refs.EntityRemap;
+        pub const RelationshipCardinality = relationships.Cardinality;
         pub const Has = ecs.Has;
         pub const Meta = ecs.ArchType(cfg.FlagInt).Meta;
         pub const Res = App.Res;
@@ -40,8 +45,6 @@ pub fn Knoedel(cfg: AppDesc) type {
         pub const CompFlag = ecs.HeapFlagSet(cfg.FlagInt).Flag;
         pub const CompInfo = ecs.HeapFlagSet(cfg.FlagInt).Info;
         pub const hashType = ecs.hashType;
-        pub const Children = ecs.Children;
-        pub const Parent = ecs.Parent;
         pub const ResourceRegistry = ecs.ResourceRegistry(cfg.FlagInt);
         pub const ConditionFn = App.SystemRegistry.ConditionFn;
         pub const SystemFn = App.SystemRegistry.SystemFn;
