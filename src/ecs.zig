@@ -2249,7 +2249,8 @@ pub fn Chain(comptime T: anytype) type {
 }
 
 pub inline fn hashStr(str: []const u8) u32 {
-    @setEvalBranchQuota(3200);
+    // System signatures with many named query parameters run past the original 3200-step comptime hash budget.
+    @setEvalBranchQuota(20000);
     var value: u32 = 2166136261;
     inline for (str) |c| value = (value ^ @as(u32, @intCast(c))) *% 16777619;
     return value;
