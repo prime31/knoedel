@@ -52,9 +52,7 @@ try app.orderSets(Schedule.update, GameSet.input, .before, GameSet.movement);
 ## How to run
 
 ```zig
-pub const kn = @import("knoedel").Knoedel(.{
-    .max_frame_mem = 128 * MB,
-});
+pub const kn = @import("knoedel");
 
 const Schedule = enum{
     init,
@@ -68,7 +66,8 @@ const Schedule = enum{
 
 pub fn main(init: std.process.Init) !void{
 
-    var app = try kn.App.init(init.gpa, init.io);
+    // Pass `null` for the default 64 MB frame arena, or a custom byte size.
+    var app = try kn.App.init(init.gpa, init.io, null);
     defer app.deinit();
 
     // add your plugins

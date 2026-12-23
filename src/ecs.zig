@@ -11,7 +11,10 @@ const json_codec = @import("json_codec.zig");
 const relationships = @import("relationships.zig");
 const entity_refs = @import("entity_refs.zig");
 
-pub const AppDesc = @import("root.zig").AppDesc;
+pub const MB: usize = 1024 * 1024;
+pub const GB: usize = MB * 1024;
+pub const DefaultFlagInt = u8;
+pub const default_max_frame_mem: usize = 64 * MB;
 
 /// The memory dictator
 pub const EcsAllocator = struct {
@@ -62,7 +65,7 @@ pub const EcsAllocator = struct {
         return Stats{
             .world_mem = 0,
             .frame_percent = @floatCast(@as(f64, @floatFromInt(self.frame_alloc.end_index)) / @as(f64, @floatFromInt(self.frame_sector.len))),
-            .frame_used_mb = @divTrunc(self.frame_alloc.end_index, @import("root.zig").MB),
+            .frame_used_mb = @divTrunc(self.frame_alloc.end_index, MB),
         };
     }
 };
@@ -127,2417 +130,2416 @@ pub const Entity = enum(u64) {
 
 /// The core ECS struct. Owner of everything
 /// Needs to have a fixed position in memory and called init on.
-pub fn App(comptime desc: AppDesc) type {
-    return struct {
-        // ----------------------------------------
-        memtator: EcsAllocator,
-        entities: struct {
-            entity_mutex: std.Io.Mutex = .init,
-            unused: std.ArrayList(Entity) = .empty,
-            count: u32 = 0,
-        } = .{},
+pub const App = struct {
+    // ----------------------------------------
+    memtator: EcsAllocator,
+    entities: struct {
+        entity_mutex: std.Io.Mutex = .init,
+        unused: std.ArrayList(Entity) = .empty,
+        count: u32 = 0,
+    } = .{},
 
-        components: ComponentRegistry(desc.FlagInt) = .{},
-        resources: ResourceRegistry(desc.FlagInt) = .{},
+    components: ComponentRegistry(DefaultFlagInt) = .{},
+    resources: ResourceRegistry(DefaultFlagInt) = .{},
 
-        systems: SystemRegistry = .{},
-        commands: CommandRegistry = .{},
-        hooks: HookRegistry(desc) = .{},
-        relations: relationships.Registry = .{},
-        stable_entities: entity_refs.StableEntities = .{},
-        editor_components: std.ArrayList(EditorComponent) = .empty,
-        world_tick: u32 = 0,
-        io: std.Io,
-        // ---------------------------------------
-        const World = @This();
+    systems: SystemRegistry = .{},
+    commands: CommandRegistry = .{},
+    hooks: HookRegistry = .{},
+    relations: relationships.Registry = .{},
+    stable_entities: entity_refs.StableEntities = .{},
+    editor_components: std.ArrayList(EditorComponent) = .empty,
+    world_tick: u32 = 0,
+    io: std.Io,
+    // ---------------------------------------
+    const World = @This();
 
-        pub fn init(gpa: std.mem.Allocator, io: std.Io) EcsError!*World {
-            const memtator = try EcsAllocator.init(gpa, desc.max_frame_mem);
-            const systems = try SystemRegistry.init(gpa);
-            const self = try gpa.create(World);
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, max_frame_mem: ?usize) EcsError!*World {
+        var memtator = try EcsAllocator.init(gpa, max_frame_mem orelse default_max_frame_mem);
+        errdefer memtator.deinit();
+        const systems = try SystemRegistry.init(gpa);
+        const self = try gpa.create(World);
 
-            self.* = .{
-                .memtator = memtator,
-                .systems = systems,
-                .io = io,
-            };
-
-            return self;
-        }
-
-        ///! valid check
-        pub fn isValid(self: *const World, ent: Entity) bool {
-            return self.components.entity_lookup.contains(ent);
-        }
-
-        pub fn deinit(self: *World) void {
-            const gpa = self.memtator.world();
-
-            // Run OnDespawn hooks on every entity ignoring children
-            // because they are in entity_lookup.
-            var it = self.components.entity_lookup.iterator();
-            while (it.next()) |entry| {
-                self.runDespawnHooks(entry.key_ptr.*) catch |err| {
-                    std.log.err(
-                        "OnDespawn hook failed during World.deinit for entity {any}: {any}",
-                        .{ entry.key_ptr.*, err },
-                    );
-                };
-            }
-
-            self.entities.unused.deinit(gpa);
-            self.commands.queue.deinit(gpa);
-            self.relations.deinit(gpa);
-            self.stable_entities.deinit(gpa);
-            self.editor_components.deinit(gpa);
-            self.components.releaseAllComponentRegistryMemory(gpa);
-            self.resources.deinit(gpa);
-            self.systems.releaseAllSystemRegistryMemory(gpa);
-            self.hooks.releaseAllHookRegistryMemory(gpa);
-            self.memtator.deinit();
-            gpa.destroy(self);
-        }
-
-        /// modify the world and a thread safe way
-        pub fn getCommands(self: *World) Commands {
-            return Commands{
-                .world = self,
-                .reg = &self.commands,
-                .frame_gpa = self.memtator.frame(),
-                .world_gpa = self.memtator.world(),
-            };
-        }
-
-        /// run a system schedule in lock free parallel
-        pub fn runPar(self: *World, schedule: anytype) void {
-            self.systems.runPar(schedule, self) catch |err| {
-                std.log.err("system failed with `{any}`", .{err});
-            };
-        }
-
-        /// run a system schedule in 'order' (depending on order added)
-        pub fn run(self: *World, schedule: anytype) void {
-            self.systems.run(schedule, self) catch |err| {
-                std.log.err("system failed with `{any}`", .{err});
-            };
-        }
-
-        /// run any system right now, pass any *const fn ptr.
-        /// does not allow for `local access`
-        pub fn runInstant(self: *World, system_fn: anytype) !void {
-            defer self.world_tick +%= 1;
-            const FnType = @typeInfo(@TypeOf(system_fn)).pointer.child;
-            const info = @typeInfo(FnType);
-
-            var sys_args: SystemRegistry.genArgType(info.@"fn".param_types) = undefined;
-
-            inline for (info.@"fn".param_types, 0..) |param_type, i| {
-                const Ty = param_type orelse @compileError("generic parameter not allowed");
-                if (@hasDecl(Ty, "fromWorld")) {
-                    var ret = try Ty.fromWorld(self);
-                    if (@hasDecl(Ty, "setWorldTick")) ret.setWorldTick(self.world_tick);
-                    @field(sys_args, cprint("{d}", .{i})) = ret;
-                    continue;
-                }
-            }
-
-            try @call(.auto, system_fn, sys_args);
-        }
-
-        /// insert a resource
-        pub fn addResource(self: *World, res: anytype) !void {
-            try self.resources.register(self.memtator.world(), res);
-        }
-
-        /// does not overwrite existing resource
-        pub fn tryAddResource(self: *World, res: anytype) !void {
-            try self.resources.tryRegister(self.memtator.world(), res);
-        }
-
-        pub fn addOnDespawnHook(
-            self: *World,
-            comptime T: type,
-            comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
-        ) EcsError!void {
-            try self.hooks.OnDespawnComp(self, self.memtator.world(), T, hook_fn);
-        }
-
-        pub fn addOnAddHook(
-            self: *World,
-            comptime T: type,
-            comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
-        ) EcsError!void {
-            try self.hooks.OnAddComp(self, self.memtator.world(), T, hook_fn);
-        }
-
-        pub fn addOnRemoveHook(
-            self: *World,
-            comptime T: type,
-            comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
-        ) EcsError!void {
-            try self.hooks.OnRemoveComp(self, self.memtator.world(), T, hook_fn);
-        }
-
-        /// add a system
-        /// accepts single function or tuple of function.
-        pub fn addSystem(self: *World, schedule: anytype, comptime func: anytype) !void {
-            try self.systems.add(self.memtator.world(), self, schedule, func, null);
-        }
-
-        /// add a system with a run time condition
-        /// accepts single function or tuple of functions.
-        pub fn addSystemEx(self: *World, schedule: anytype, comptime run_fn: anytype, comptime condition_fn: SystemRegistry.ConditionFn) !void {
-            try self.systems.add(self.memtator.world(), self, schedule, run_fn, condition_fn);
-        }
-
-        /// add a system with optional set membership and condition
-        pub fn addSystemWith(self: *World, schedule: anytype, comptime run_fn: anytype, comptime options: anytype) !void {
-            try self.systems.addWithOptions(self.memtator.world(), self, schedule, run_fn, options);
-        }
-
-        /// order two system sets within one schedule
-        pub fn orderSets(self: *World, schedule: anytype, comptime first: anytype, relation: SetRelation, comptime second: anytype) !void {
-            try self.systems.orderSets(self.memtator.world(), schedule, first, relation, second);
-        }
-
-        /// order adjacent system sets within one schedule
-        pub fn chainSets(self: *World, schedule: anytype, comptime sets: anytype) !void {
-            try self.systems.chainSets(self.memtator.world(), schedule, sets);
-        }
-
-        ///! get a resource
-        pub fn resource(self: *const World, comptime R: type) EcsError!*R {
-            return self.resources.get(R) orelse return EcsError.ResourceNotFound;
-        }
-
-        /// get a resource by type
-        pub fn getResource(self: *const World, comptime R: type) EcsError!*R {
-            return self.resources.get(R) orelse return EcsError.ResourceNotFound;
-        }
-
-        /// Edges are unordered and detached when either endpoint despawns. Mutate only at a sync point.
-        pub fn addRelation(self: *World, comptime R: type, source: Entity, target: Entity) EcsError!void {
-            if (!self.isValid(source) or !self.isValid(target)) return EcsError.EntityNotFound;
-            const store = try self.relations.getOrCreate(self.memtator.world(), R);
-            try store.add(self.memtator.world(), source, target);
-        }
-
-        pub fn removeRelation(self: *World, comptime R: type, source: Entity, target: Entity) bool {
-            const store = self.relations.get(R) orelse return false;
-            return store.remove(source, target);
-        }
-
-        /// The returned store and its iterators are read-only and invalidated by relation mutation.
-        pub fn relationStore(self: *const World, comptime R: type) ?*const relationships.Store(R) {
-            return self.relations.get(R);
-        }
-
-        pub fn bindStableId(self: *World, entity: Entity, id: entity_refs.StableId) EcsError!void {
-            if (!self.isValid(entity)) return EcsError.EntityNotFound;
-            try self.stable_entities.bind(self.memtator.world(), entity, id);
-        }
-
-        pub fn unbindStableId(self: *World, entity: Entity) void {
-            self.stable_entities.unbind(entity);
-        }
-
-        pub fn resolveStableId(self: *const World, id: entity_refs.StableId) ?Entity {
-            return self.stable_entities.by_id.get(id);
-        }
-
-        pub fn stableId(self: *const World, entity: Entity) ?entity_refs.StableId {
-            return self.stable_entities.by_entity.get(entity);
-        }
-
-        pub const EditorComponent = struct {
-            name: []const u8,
-            hash: u32,
-            size: usize,
-            add: *const fn (*World, Entity) EcsError!void,
-            remove: *const fn (*World, Entity) EcsError!void,
-            read: *const fn (*World, Entity) ?*const anyopaque,
-            write: *const fn (*World, Entity) ?*anyopaque,
+        self.* = .{
+            .memtator = memtator,
+            .systems = systems,
+            .io = io,
         };
 
-        /// Register a component for runtime discovery. Structural edits are queued; pointers expire on structural edits.
-        pub fn registerEditorComponent(self: *World, comptime C: type, comptime name: []const u8, comptime default: C) EcsError!void {
-            for (self.editor_components.items) |entry| {
-                if (entry.hash == hashType(C) or std.mem.eql(u8, entry.name, name)) return error.DuplicateEditorComponent;
-            }
-            _ = self.components.component_flags.getFlag(C);
-            try self.editor_components.append(self.memtator.world(), .{
-                .name = name,
-                .hash = hashType(C),
-                .size = @sizeOf(C),
-                .add = (struct {
-                    fn run(world: *World, entity: Entity) EcsError!void {
-                        if (!world.isValid(entity)) return EcsError.EntityNotFound;
-                        if (world.components.getSingle(entity, C) != null) return error.ComponentAlreadyExists;
-                        const command = world.getCommands();
-                        const ptr = try command.frame_gpa.create(Entity);
-                        ptr.* = entity;
-                        try command.add(.{
-                            .ptr = ptr,
-                            .run = (struct {
-                                fn execute(ctx: *anyopaque, w: *World) EcsError!void {
-                                    const ent: *Entity = @ptrCast(@alignCast(ctx));
-                                    if (!w.isValid(ent.*)) return EcsError.EntityNotFound;
-                                    if (w.components.getSingle(ent.*, C) != null) return error.ComponentAlreadyExists;
-                                    const insert = try insertCommand(w.memtator.frame(), ent.*, default);
-                                    try insert.run(insert.ptr, w);
-                                }
-                            }).execute,
-                        });
-                    }
-                }).run,
-                .remove = (struct {
-                    fn run(world: *World, entity: Entity) EcsError!void {
-                        if (!world.isValid(entity)) return EcsError.EntityNotFound;
-                        if (world.components.getSingle(entity, C) == null) return EcsError.ComponentNotFound;
-                        const command = world.getCommands();
-                        const ptr = try command.frame_gpa.create(Entity);
-                        ptr.* = entity;
-                        try command.add(.{
-                            .ptr = ptr,
-                            .run = (struct {
-                                fn execute(ctx: *anyopaque, w: *World) EcsError!void {
-                                    const ent: *Entity = @ptrCast(@alignCast(ctx));
-                                    if (!w.isValid(ent.*)) return EcsError.EntityNotFound;
-                                    if (w.components.getSingle(ent.*, C) == null) return EcsError.ComponentNotFound;
-                                    const remove = try removeCommand(w.memtator.frame(), ent.*, C);
-                                    try remove.run(remove.ptr, w);
-                                }
-                            }).execute,
-                        });
-                    }
-                }).run,
-                .read = (struct {
-                    fn run(world: *World, entity: Entity) ?*const anyopaque {
-                        return world.components.getSingle(entity, C);
-                    }
-                }).run,
-                .write = (struct {
-                    fn run(world: *World, entity: Entity) ?*anyopaque {
-                        return world.components.getSingleAndUpdate(world.world_tick, entity, C);
-                    }
-                }).run,
-            });
+        return self;
+    }
+
+    ///! valid check
+    pub fn isValid(self: *const World, ent: Entity) bool {
+        return self.components.entity_lookup.contains(ent);
+    }
+
+    pub fn deinit(self: *World) void {
+        const gpa = self.memtator.world();
+
+        // Run OnDespawn hooks on every entity ignoring children
+        // because they are in entity_lookup.
+        var it = self.components.entity_lookup.iterator();
+        while (it.next()) |entry| {
+            self.runDespawnHooks(entry.key_ptr.*) catch |err| {
+                std.log.err(
+                    "OnDespawn hook failed during World.deinit for entity {any}: {any}",
+                    .{ entry.key_ptr.*, err },
+                );
+            };
         }
 
-        pub fn editorComponents(self: *const World) []const EditorComponent {
-            return self.editor_components.items;
-        }
+        self.entities.unused.deinit(gpa);
+        self.commands.queue.deinit(gpa);
+        self.relations.deinit(gpa);
+        self.stable_entities.deinit(gpa);
+        self.editor_components.deinit(gpa);
+        self.components.releaseAllComponentRegistryMemory(gpa);
+        self.resources.deinit(gpa);
+        self.systems.releaseAllSystemRegistryMemory(gpa);
+        self.hooks.releaseAllHookRegistryMemory(gpa);
+        self.memtator.deinit();
+        gpa.destroy(self);
+    }
 
-        /// get a resource by type
-        /// creates a default impl of the type and returns it. Type must have defaults!
-        pub fn getOrDefaultResource(self: *World, comptime R: type) EcsError!*R {
-            return try self.resources.getOrDefault(self.memtator.world(), R);
-        }
-
-        /// update tick
-        /// runs all remaining commands and resets the frame arena
-        pub fn update(self: *World) void {
-            self.flushCommands();
-            _ = self.memtator.resetFrame();
-            self.world_tick = self.world_tick +% 1;
-        }
-
-        pub const ComponentHeader = struct {
-            hash: u32,
-            name: []const u8,
-            size: usize,
+    /// modify the world and a thread safe way
+    pub fn getCommands(self: *World) Commands {
+        return Commands{
+            .world = self,
+            .reg = &self.commands,
+            .frame_gpa = self.memtator.frame(),
+            .world_gpa = self.memtator.world(),
         };
+    }
 
-        pub const ResourceHeader = struct {
-            hash: u32,
-            name: []const u8,
-            size: usize,
+    /// run a system schedule in lock free parallel
+    pub fn runPar(self: *World, schedule: anytype) void {
+        self.systems.runPar(schedule, self) catch |err| {
+            std.log.err("system failed with `{any}`", .{err});
         };
+    }
 
-        pub const SceneWriteEvent = union(enum) {
-            begin_scene,
-            end_scene,
-            begin_entity: Entity,
-            end_entity: Entity,
-            begin_component: ComponentHeader,
-            end_component: ComponentHeader,
-            begin_resource: ResourceHeader,
-            end_resource: ResourceHeader,
+    /// run a system schedule in 'order' (depending on order added)
+    pub fn run(self: *World, schedule: anytype) void {
+        self.systems.run(schedule, self) catch |err| {
+            std.log.err("system failed with `{any}`", .{err});
         };
+    }
 
-        pub const SceneReadEvent = union(enum) {
-            begin_scene,
-            end_scene,
-            begin_entity: Entity,
-            end_entity,
-            begin_component: ComponentHeader,
-            end_component,
-            begin_resource: ResourceHeader,
-            end_resource,
-        };
+    /// run any system right now, pass any *const fn ptr.
+    /// does not allow for `local access`
+    pub fn runInstant(self: *World, system_fn: anytype) !void {
+        defer self.world_tick +%= 1;
+        const FnType = @typeInfo(@TypeOf(system_fn)).pointer.child;
+        const info = @typeInfo(FnType);
 
-        pub const SceneCodec = struct {
-            ptr: *anyopaque,
-            /// Owns all scene-level framing, names, delimiters, counts, and bytecode.
-            writeEvent: WriteEventFn,
-            readEvent: ReadEventFn,
-            /// Skips only the current component payload. ECS still consumes `end_component`.
-            skipComponentPayload: SkipEventFn,
-            /// Skips only the current resource payload. ECS still consumes `end_resource`.
-            skipResourcePayload: SkipResourceFn,
+        var sys_args: SystemRegistry.genArgType(info.@"fn".param_types) = undefined;
 
-            pub const WriteEventFn = *const fn (*anyopaque, SceneWriteEvent, *std.Io.Writer) anyerror!void;
-            pub const ReadEventFn = *const fn (*anyopaque, *std.Io.Reader) anyerror!SceneReadEvent;
-            pub const SkipEventFn = *const fn (*anyopaque, ComponentHeader, *std.Io.Reader) anyerror!void;
-            pub const SkipResourceFn = *const fn (*anyopaque, ResourceHeader, *std.Io.Reader) anyerror!void;
-        };
-
-        pub fn registerComponentCodec(
-            self: *World,
-            comptime C: type,
-            name: []const u8,
-            comptime serializeFn: *const fn (*const C, *std.Io.Writer) anyerror!void,
-            comptime deserializeFn: *const fn (*C, std.mem.Allocator, *std.Io.Reader) anyerror!void,
-        ) !void {
-            try self.components.registerCodec(self.memtator.world(), C, .{
-                .name = name,
-                .serialize = (struct {
-                    fn run(ptr: *const anyopaque, w: *std.Io.Writer) anyerror!void {
-                        const comp: *const C = @ptrCast(@alignCast(ptr));
-                        try serializeFn(comp, w);
-                    }
-                }).run,
-                .deserialize = (struct {
-                    fn run(ptr: *anyopaque, allocator: std.mem.Allocator, r: *std.Io.Reader) anyerror!void {
-                        const comp: *C = @ptrCast(@alignCast(ptr));
-                        try deserializeFn(comp, allocator, r);
-                    }
-                }).run,
-            });
-        }
-
-        pub fn registerResourceCodec(
-            self: *World,
-            comptime R: type,
-            name: []const u8,
-            comptime serializeFn: *const fn (*const R, *std.Io.Writer) anyerror!void,
-            comptime deserializeFn: *const fn (*R, std.mem.Allocator, *std.Io.Reader) anyerror!void,
-        ) !void {
-            try self.resources.registerCodec(self.memtator.world(), R, .{
-                .name = name,
-                .serialize = (struct {
-                    fn run(ptr: *const anyopaque, w: *std.Io.Writer) anyerror!void {
-                        const res: *const R = @ptrCast(@alignCast(ptr));
-                        try serializeFn(res, w);
-                    }
-                }).run,
-                .deserializeRegister = (struct {
-                    fn run(reg: *ResourceRegistry(desc.FlagInt), gpa: std.mem.Allocator, r: *std.Io.Reader) anyerror!void {
-                        var res: R = undefined;
-                        try deserializeFn(&res, gpa, r);
-                        try reg.register(gpa, res);
-                    }
-                }).run,
-            });
-        }
-
-        pub fn importScene(self: *World, r: *std.Io.Reader, scene: SceneCodec) !void {
-            switch (try scene.readEvent(scene.ptr, r)) {
-                .begin_scene => {},
-                else => return error.MalformedScene,
-            }
-
-            var reading_resources = false;
-            while (true) {
-                switch (try scene.readEvent(scene.ptr, r)) {
-                    .end_scene => return,
-                    .begin_entity => |entity| {
-                        if (reading_resources) return error.MalformedScene;
-                        try self.importEntityAfterBegin(entity, r, scene);
-                    },
-                    .begin_resource => |header| {
-                        reading_resources = true;
-                        try self.importResourceAfterBegin(header, r, scene);
-                    },
-                    else => return error.MalformedScene,
-                }
+        inline for (info.@"fn".param_types, 0..) |param_type, i| {
+            const Ty = param_type orelse @compileError("generic parameter not allowed");
+            if (@hasDecl(Ty, "fromWorld")) {
+                var ret = try Ty.fromWorld(self);
+                if (@hasDecl(Ty, "setWorldTick")) ret.setWorldTick(self.world_tick);
+                @field(sys_args, cprint("{d}", .{i})) = ret;
+                continue;
             }
         }
 
-        pub fn importEntity(self: *World, entity: Entity, r: *std.Io.Reader, scene: SceneCodec) !void {
-            switch (try scene.readEvent(scene.ptr, r)) {
-                .begin_entity => try self.importEntityAfterBegin(entity, r, scene),
-                else => return error.MalformedScene,
-            }
+        try @call(.auto, system_fn, sys_args);
+    }
+
+    /// insert a resource
+    pub fn addResource(self: *World, res: anytype) !void {
+        try self.resources.register(self.memtator.world(), res);
+    }
+
+    /// does not overwrite existing resource
+    pub fn tryAddResource(self: *World, res: anytype) !void {
+        try self.resources.tryRegister(self.memtator.world(), res);
+    }
+
+    pub fn addOnDespawnHook(
+        self: *World,
+        comptime T: type,
+        comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
+    ) EcsError!void {
+        try self.hooks.OnDespawnComp(self, self.memtator.world(), T, hook_fn);
+    }
+
+    pub fn addOnAddHook(
+        self: *World,
+        comptime T: type,
+        comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
+    ) EcsError!void {
+        try self.hooks.OnAddComp(self, self.memtator.world(), T, hook_fn);
+    }
+
+    pub fn addOnRemoveHook(
+        self: *World,
+        comptime T: type,
+        comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
+    ) EcsError!void {
+        try self.hooks.OnRemoveComp(self, self.memtator.world(), T, hook_fn);
+    }
+
+    /// add a system
+    /// accepts single function or tuple of function.
+    pub fn addSystem(self: *World, schedule: anytype, comptime func: anytype) !void {
+        try self.systems.add(self.memtator.world(), self, schedule, func, null);
+    }
+
+    /// add a system with a run time condition
+    /// accepts single function or tuple of functions.
+    pub fn addSystemEx(self: *World, schedule: anytype, comptime run_fn: anytype, comptime condition_fn: SystemRegistry.ConditionFn) !void {
+        try self.systems.add(self.memtator.world(), self, schedule, run_fn, condition_fn);
+    }
+
+    /// add a system with optional set membership and condition
+    pub fn addSystemWith(self: *World, schedule: anytype, comptime run_fn: anytype, comptime options: anytype) !void {
+        try self.systems.addWithOptions(self.memtator.world(), self, schedule, run_fn, options);
+    }
+
+    /// order two system sets within one schedule
+    pub fn orderSets(self: *World, schedule: anytype, comptime first: anytype, relation: SetRelation, comptime second: anytype) !void {
+        try self.systems.orderSets(self.memtator.world(), schedule, first, relation, second);
+    }
+
+    /// order adjacent system sets within one schedule
+    pub fn chainSets(self: *World, schedule: anytype, comptime sets: anytype) !void {
+        try self.systems.chainSets(self.memtator.world(), schedule, sets);
+    }
+
+    ///! get a resource
+    pub fn resource(self: *const World, comptime R: type) EcsError!*R {
+        return self.resources.get(R) orelse return EcsError.ResourceNotFound;
+    }
+
+    /// get a resource by type
+    pub fn getResource(self: *const World, comptime R: type) EcsError!*R {
+        return self.resources.get(R) orelse return EcsError.ResourceNotFound;
+    }
+
+    /// Edges are unordered and detached when either endpoint despawns. Mutate only at a sync point.
+    pub fn addRelation(self: *World, comptime R: type, source: Entity, target: Entity) EcsError!void {
+        if (!self.isValid(source) or !self.isValid(target)) return EcsError.EntityNotFound;
+        const store = try self.relations.getOrCreate(self.memtator.world(), R);
+        try store.add(self.memtator.world(), source, target);
+    }
+
+    pub fn removeRelation(self: *World, comptime R: type, source: Entity, target: Entity) bool {
+        const store = self.relations.get(R) orelse return false;
+        return store.remove(source, target);
+    }
+
+    /// The returned store and its iterators are read-only and invalidated by relation mutation.
+    pub fn relationStore(self: *const World, comptime R: type) ?*const relationships.Store(R) {
+        return self.relations.get(R);
+    }
+
+    pub fn bindStableId(self: *World, entity: Entity, id: entity_refs.StableId) EcsError!void {
+        if (!self.isValid(entity)) return EcsError.EntityNotFound;
+        try self.stable_entities.bind(self.memtator.world(), entity, id);
+    }
+
+    pub fn unbindStableId(self: *World, entity: Entity) void {
+        self.stable_entities.unbind(entity);
+    }
+
+    pub fn resolveStableId(self: *const World, id: entity_refs.StableId) ?Entity {
+        return self.stable_entities.by_id.get(id);
+    }
+
+    pub fn stableId(self: *const World, entity: Entity) ?entity_refs.StableId {
+        return self.stable_entities.by_entity.get(entity);
+    }
+
+    pub const EditorComponent = struct {
+        name: []const u8,
+        hash: u32,
+        size: usize,
+        add: *const fn (*World, Entity) EcsError!void,
+        remove: *const fn (*World, Entity) EcsError!void,
+        read: *const fn (*World, Entity) ?*const anyopaque,
+        write: *const fn (*World, Entity) ?*anyopaque,
+    };
+
+    /// Register a component for runtime discovery. Structural edits are queued; pointers expire on structural edits.
+    pub fn registerEditorComponent(self: *World, comptime C: type, comptime name: []const u8, comptime default: C) EcsError!void {
+        for (self.editor_components.items) |entry| {
+            if (entry.hash == hashType(C) or std.mem.eql(u8, entry.name, name)) return error.DuplicateEditorComponent;
         }
-
-        fn importEntityAfterBegin(self: *World, entity: Entity, r: *std.Io.Reader, scene: SceneCodec) !void {
-            try self.claimEntityId(entity);
-
-            while (true) {
-                switch (try scene.readEvent(scene.ptr, r)) {
-                    .end_entity => return,
-                    .begin_component => |header| {
-                        const codec = self.components.codecs.get(header.hash) orelse {
-                            try scene.skipComponentPayload(scene.ptr, header, r);
-                            try self.readEndComponent(r, scene);
-                            continue;
-                        };
-                        const flag = self.components.component_flags.getFlagFromHash(header.hash) orelse {
-                            try scene.skipComponentPayload(scene.ptr, header, r);
-                            try self.readEndComponent(r, scene);
-                            continue;
-                        };
-                        const info = self.components.component_flags.getId(flag);
-                        if (header.size != 0 and header.size != info.size) return error.ComponentListMismatch;
-
-                        const raw = try self.allocComponentTemp(info.size, info.alignment);
-                        defer self.freeComponentTemp(raw, info.alignment);
-
-                        try codec.deserialize(raw.ptr, self.memtator.world(), r);
-                        try self.components.addRaw(self.memtator.world(), self.world_tick, entity, flag, raw);
-
-                        try self.readEndComponent(r, scene);
-                    },
-                    else => return error.MalformedScene,
-                }
-            }
-        }
-
-        fn importResourceAfterBegin(self: *World, header: ResourceHeader, r: *std.Io.Reader, scene: SceneCodec) !void {
-            const codec = self.resources.codecs.get(header.hash) orelse {
-                try scene.skipResourcePayload(scene.ptr, header, r);
-                try self.readEndResource(r, scene);
-                return;
-            };
-            const flag = self.resources.resource_flags.getFlagFromHash(header.hash) orelse {
-                try scene.skipResourcePayload(scene.ptr, header, r);
-                try self.readEndResource(r, scene);
-                return;
-            };
-            const info = self.resources.resource_flags.getId(flag);
-            if (header.size != 0 and header.size != info.size) return error.ResourceListMismatch;
-
-            try codec.deserializeRegister(&self.resources, self.memtator.world(), r);
-            try self.readEndResource(r, scene);
-        }
-
-        fn readEndComponent(_: *World, r: *std.Io.Reader, scene: SceneCodec) !void {
-            switch (try scene.readEvent(scene.ptr, r)) {
-                .end_component => {},
-                else => return error.MalformedScene,
-            }
-        }
-
-        fn readEndResource(_: *World, r: *std.Io.Reader, scene: SceneCodec) !void {
-            switch (try scene.readEvent(scene.ptr, r)) {
-                .end_resource => {},
-                else => return error.MalformedScene,
-            }
-        }
-
-        fn allocComponentTemp(self: *World, size: usize, alignment: usize) ![]u8 {
-            if (size == 0) return &.{};
-            const ptr = self.memtator.world().rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse return error.OutOfMemory;
-            return ptr[0..size];
-        }
-
-        fn freeComponentTemp(self: *World, bytes: []u8, alignment: usize) void {
-            if (bytes.len == 0) return;
-            self.memtator.world().rawFree(bytes, .fromByteUnits(alignment), @returnAddress());
-        }
-
-        pub fn exportScene(self: *World, w: *std.Io.Writer, scene: SceneCodec, comptime Ctag: type) !void {
-            try scene.writeEvent(scene.ptr, .begin_scene, w);
-
-            const q = try QueryF(struct { e: Entity }, .With(Ctag)).fromWorld(self);
-            var it = q.iter();
-
-            while (it.next()) |en| {
-                self.exportEntity(en.e, w, scene) catch |err| switch (err) {
-                    error.EntityHasNoExportComponents => {},
-                    else => |e| return e,
-                };
-            }
-
-            try self.exportResources(w, scene);
-            try scene.writeEvent(scene.ptr, .end_scene, w);
-        }
-
-        pub fn exportEntity(self: *const World, entity: Entity, w: *std.Io.Writer, scene: SceneCodec) !void {
-            const arch_id = self.components.entity_lookup.get(entity) orelse return error.EntityNotFound;
-            const arch = &self.components.archtypes.items[arch_id];
-            const entity_arch_index = arch.entity_lookup.get(entity).?;
-
-            var has_export_comps = false;
-            for (arch.columns.items) |*col| {
-                _ = self.components.codecs.get(col.hash) orelse continue;
-                has_export_comps = true;
-            }
-
-            if (!has_export_comps) return error.EntityHasNoExportComponents;
-
-            try scene.writeEvent(scene.ptr, .{ .begin_entity = entity }, w);
-
-            for (arch.columns.items) |*col| {
-                const codec = self.components.codecs.get(col.hash) orelse continue;
-                const raw = arch.getSingleRaw(entity_arch_index, col);
-                const header = ComponentHeader{
-                    .hash = col.hash,
-                    .name = codec.name,
-                    .size = col.size,
-                };
-
-                try scene.writeEvent(scene.ptr, .{ .begin_component = header }, w);
-                try codec.serialize(raw.ptr, w);
-                try scene.writeEvent(scene.ptr, .{ .end_component = header }, w);
-            }
-
-            try scene.writeEvent(scene.ptr, .{ .end_entity = entity }, w);
-        }
-
-        pub fn exportResources(self: *const World, w: *std.Io.Writer, scene: SceneCodec) !void {
-            var it = self.resources.data.iterator();
-            while (it.next()) |entry| {
-                const hash = entry.key_ptr.*;
-                const codec = self.resources.codecs.get(hash) orelse continue;
-                const flag = self.resources.resource_flags.getFlagFromHash(hash) orelse continue;
-                const info = self.resources.resource_flags.getId(flag);
-                const header = ResourceHeader{
-                    .hash = hash,
-                    .name = codec.name,
-                    .size = info.size,
-                };
-
-                try scene.writeEvent(scene.ptr, .{ .begin_resource = header }, w);
-                try codec.serialize(entry.value_ptr.ctx, w);
-                try scene.writeEvent(scene.ptr, .{ .end_resource = header }, w);
-            }
-        }
-
-        /// flush the command queue
-        /// not thread safe. Should be called between schedules
-        pub fn flushCommands(self: *World) void {
-            self.commands.runAllUnsafe(self);
-            self.world_tick +%= 1;
-        }
-
-        fn runDespawnHooks(self: *World, ent: Entity) EcsError!void {
-            const arch_id = self.components.entity_lookup.get(ent) orelse return;
-
-            // ----------------------------------------
-            // hook
-            const mask = self.components.archtypes.items[arch_id].mask;
-            const hook_mask = mask.intersectWith(self.hooks.has_despawn_hook);
-            var it = hook_mask.iterator();
-            while (it.next()) |flag| {
-                const ptr = self.components.getSingleOpaque(ent, flag).?;
-                try self.hooks.runDespawnHook(flag, ptr, ent, self);
-            }
-            // ----------------------------------------
-
-        }
-
-        fn despawn(self: *World, ent: Entity) EcsError!void {
-            if (!self.isValid(ent)) return;
-            try self.runDespawnHooks(ent);
-            try self.components.despawn(self.memtator.world(), ent);
-            self.relations.removeEntity(ent);
-            self.stable_entities.unbind(ent);
-            try self.entities.unused.append(self.memtator.world(), ent);
-        }
-
-        /// total used entities
-        pub fn entityCount(self: *World) usize {
-            return @intCast(self.components.entity_lookup.count());
-        }
-
-        /// add a plugin. Any struct that implements a `plugin(app:*App) !void` is considered a plugin.
-        pub fn addPlugin(self: *World, mod: type) !void {
-            try mod.plugin(self);
-        }
-
-        /// threadsafe next entity id
-        pub fn nextEntityId(self: *World) Entity {
-            self.entities.entity_mutex.lockUncancelable(self.io);
-            defer self.entities.entity_mutex.unlock(self.io);
-
-            if (self.entities.unused.items.len > 0) {
-                var ent = self.entities.unused.pop().?;
-                ent.incGen();
-                return ent;
-            } else {
-                const ent = Entity.new(self.entities.count + 1); // avoid using 0 which is our .placeholder
-                self.entities.count += 1;
-                return ent;
-            }
-        }
-
-        /// Claim a specific entity id for use. Despawns any existing entity
-        /// occupying the same slot first.
-        pub fn claimEntityId(self: *World, entity: Entity) EcsError!void {
-            if (self.liveEntityWithId(entity.id())) |live_entity| {
-                try self.despawn(live_entity);
-            }
-
-            self.entities.entity_mutex.lockUncancelable(self.io);
-            defer self.entities.entity_mutex.unlock(self.io);
-
-            const idx = entity.id();
-
-            // remove from unused pool
-            var i: usize = 0;
-            while (i < self.entities.unused.items.len) {
-                if (self.entities.unused.items[i].id() == idx) {
-                    _ = self.entities.unused.swapRemove(i);
-                } else {
-                    i += 1;
-                }
-            }
-
-            // extend count if needed, filling gaps into unused
-            if (idx > self.entities.count) {
-                var gap: u32 = self.entities.count + 1;
-                while (gap < idx) : (gap += 1) {
-                    try self.entities.unused.append(self.memtator.world(), Entity.new(gap));
-                }
-                self.entities.count = idx;
-            }
-        }
-
-        fn liveEntityWithId(self: *World, idx: u32) ?Entity {
-            var it = self.components.entity_lookup.iterator();
-            while (it.next()) |entry| {
-                if (entry.key_ptr.id() == idx) return entry.key_ptr.*;
-            }
-            return null;
-        }
-
-        /// main system scheduler
-        pub const SystemRegistry = struct {
-            // --------------------------
-            systems: std.AutoHashMapUnmanaged(SystemID, OpaqueSystem) = .empty,
-            locals: std.AutoHashMapUnmanaged(SystemID, LocalRegistry(desc.FlagInt)) = .empty,
-            system_ids: std.AutoHashMapUnmanaged(usize, SystemID) = .empty,
-            signature_history: std.AutoHashMapUnmanaged(u32, SignatureHistory) = .empty,
-            schedule_order: std.AutoHashMapUnmanaged(ScheduleID, Schedule) = .empty,
-            // --------------------------
-
-            const Self = @This();
-            const LocalRegistry = ResourceRegistry;
-            pub const ConditionFn = *const fn (*World, *LocalRegistry(desc.FlagInt)) EcsError!bool;
-            pub const SystemFn = *const fn (*anyopaque, *World, *LocalRegistry(desc.FlagInt), u32) EcsError!void;
-            pub const SystemID = u32;
-            const TypeID = u32;
-            const SystemIndex = u32;
-            const SetIndex = u32;
-            const ScheduleID = struct {
-                type_id: TypeID,
-                value: u32,
-
-                pub fn from(schedule: anytype) ScheduleID {
-                    const T = @TypeOf(schedule);
-                    if (@typeInfo(T) != .@"enum") {
-                        @compileError("Schedule must be an enum");
-                    }
-
-                    const backingInt = @backingInt(schedule);
-                    return .{
-                        .type_id = hashType(T),
-                        .value = switch (@typeInfo(@TypeOf(backingInt))) {
-                            .int => |info| if (info.signedness == .signed)
-                                @bitCast(@as(i32, backingInt))
-                            else
-                                @intCast(backingInt),
-                            else => unreachable,
-                        },
-                    };
-                }
-            };
-
-            const SetID = struct {
-                type_id: TypeID,
-                value: u32,
-
-                pub fn from(set_value: anytype) SetID {
-                    const T = @TypeOf(set_value);
-                    if (@typeInfo(T) != .@"enum") {
-                        @compileError("System sets must be enum values");
-                    }
-
-                    const backingInt = @backingInt(set_value);
-                    return .{
-                        .type_id = hashType(T),
-                        .value = switch (@typeInfo(@TypeOf(backingInt))) {
-                            .int => |info| if (info.signedness == .signed)
-                                @bitCast(@as(i32, backingInt))
-                            else
-                                @intCast(backingInt),
-                            else => unreachable,
-                        },
-                    };
-                }
-
-                fn eql(lhs: SetID, rhs: SetID) bool {
-                    return lhs.type_id == rhs.type_id and lhs.value == rhs.value;
-                }
-            };
-
-            const OrderEdge = struct {
-                before: SetID,
-                after: SetID,
-                before_debug: []const u8,
-                after_debug: []const u8,
-            };
-
-            const SetEntry = struct {
-                id: SetID,
-                debug: []const u8,
-                members: std.ArrayList(SystemIndex) = .empty,
-                successors: std.ArrayList(SetIndex) = .empty,
-            };
-
-            const ScheduledSystem = struct {
-                id: SystemID,
-                index: SystemIndex,
-                deps: ?std.ArrayList(SystemIndex) = null,
-                dependents: std.ArrayList(SystemIndex) = .empty,
-                sets: std.ArrayList(SetIndex) = .empty,
-            };
-
-            const SignatureHistory = struct {
-                first_address: usize,
-                first_id: SystemID,
-                multiple: bool = false,
-            };
-
-            /// a system's mem representation
-            pub const OpaqueSystem = struct {
-                access: Access(desc.FlagInt),
-                ptr: *anyopaque,
-                run: SystemRegistry.SystemFn,
-                condition: ?SystemRegistry.ConditionFn = null,
-                signature_hash: u32,
-                debug: []u8,
-                run_time_ns: i128 = 0,
-                batch_id: usize = 0,
-                last_run_tick: u32 = 0,
-            };
-
-            pub const Schedule = struct {
-                systems: std.ArrayList(ScheduledSystem) = .empty,
-                sets: std.ArrayList(SetEntry) = .empty,
-                set_map: std.AutoHashMapUnmanaged(SetID, SetIndex) = .empty,
-                batch_count: usize = 0,
-                run_time_ns: i128 = 0,
-            };
-
-            pub fn init(_: std.mem.Allocator) !Self {
-                return .{};
-            }
-
-            /// hot-reload teardown: frees systems and schedule order, keeps `locals` and
-            /// system identities so re-registered functions reattach their locals
-            /// (`OnEnter` observers, `kn.Local` state) and keep their switch IDs.
-            pub fn clear(self: *Self, gpa: std.mem.Allocator) void {
-                var systemDebugIterator = self.systems.iterator();
-                while (systemDebugIterator.next()) |systemEntry| {
-                    gpa.free(systemEntry.value_ptr.debug);
-                }
-                self.systems.deinit(gpa);
-                self.systems = .empty;
-                var scheduleIterator = self.schedule_order.iterator();
-                while (scheduleIterator.next()) |scheduleEntry| {
-                    const schedule = scheduleEntry.value_ptr;
-                    for (schedule.systems.items) |*scheduledSystemEntry| {
-                        if (scheduledSystemEntry.deps) |*dependencyList| {
-                            dependencyList.deinit(gpa);
-                        }
-                        scheduledSystemEntry.dependents.deinit(gpa);
-                        scheduledSystemEntry.sets.deinit(gpa);
-                    }
-                    schedule.systems.deinit(gpa);
-                    for (schedule.sets.items) |*setEntry| {
-                        setEntry.members.deinit(gpa);
-                        setEntry.successors.deinit(gpa);
-                    }
-                    schedule.sets.deinit(gpa);
-                    schedule.set_map.deinit(gpa);
-                }
-                self.schedule_order.deinit(gpa);
-                self.schedule_order = .empty;
-            }
-
-            /// full teardown: `clear` plus per-system locals
-            pub fn releaseAllSystemRegistryMemory(self: *Self, gpa: std.mem.Allocator) void {
-                self.clear(gpa);
-                var localRegistryIterator = self.locals.iterator();
-                while (localRegistryIterator.next()) |localRegistryEntry| {
-                    localRegistryEntry.value_ptr.deinit(gpa);
-                }
-                self.locals.deinit(gpa);
-                self.locals = .empty;
-                self.system_ids.deinit(gpa);
-                self.system_ids = .empty;
-                self.signature_history.deinit(gpa);
-                self.signature_history = .empty;
-            }
-
-            pub fn getScheduleTime(self: *SystemRegistry, schedule: anytype) i128 {
-                comptime {
-                    if (@typeInfo(@TypeOf(schedule)) != .@"enum") @compileError("schedule needs to be of type enum");
-                }
-                const set = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return 0;
-                return set.run_time_ns;
-            }
-
-            /// Extracting the original function path from the return type.
-            inline fn extractFnName(comptime func: anytype) []const u8 {
-                if (!@inComptime()) @compileError("lol");
-                const fn_type = @typeInfo(@TypeOf(func)).pointer.child;
-                const info = @typeInfo(fn_type);
-                const ret_str: []const u8 = @typeName(info.@"fn".return_type.?);
-
-                return comptime blk: {
-                    if (ret_str.len <= 28) {
-                        // TODO: this is a bug, same name, same hash, same locals
-                        break :blk "anonym";
-                    }
-
-                    const fstr = ret_str[28..]; // constrained by system signature, won't move
-                    var c: u32 = 0;
-                    while (fstr[c] != ')') {
-                        c += 1;
-                    }
-                    break :blk fstr[0..c];
-                };
-            }
-
-            const ScheduleStats = struct {
-                pub const InfoEntry = struct {
-                    batch_id: usize,
-                    name: []u8,
-                    avg_ns: i128,
-                };
-                avg_ns: i128 = 0,
-                batch_count: usize = 0,
-                batches: std.ArrayList(InfoEntry) = .empty,
-            };
-
-            pub fn scheduleInfo(self: *const Self, gpa: std.mem.Allocator, schedule: anytype) !ScheduleStats {
-                const set: *Schedule = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return error.NotFound;
-                var info = ScheduleStats{};
-
-                for (set.systems.items) |*en| {
-                    const sys = self.systems.getPtr(en.id) orelse continue;
-                    try info.batches.append(gpa, .{
-                        .batch_id = sys.batch_id,
-                        .name = sys.debug,
-                        .avg_ns = sys.run_time_ns,
+        _ = self.components.component_flags.getFlag(C);
+        try self.editor_components.append(self.memtator.world(), .{
+            .name = name,
+            .hash = hashType(C),
+            .size = @sizeOf(C),
+            .add = (struct {
+                fn run(world: *World, entity: Entity) EcsError!void {
+                    if (!world.isValid(entity)) return EcsError.EntityNotFound;
+                    if (world.components.getSingle(entity, C) != null) return error.ComponentAlreadyExists;
+                    const command = world.getCommands();
+                    const ptr = try command.frame_gpa.create(Entity);
+                    ptr.* = entity;
+                    try command.add(.{
+                        .ptr = ptr,
+                        .run = (struct {
+                            fn execute(ctx: *anyopaque, w: *World) EcsError!void {
+                                const ent: *Entity = @ptrCast(@alignCast(ctx));
+                                if (!w.isValid(ent.*)) return EcsError.EntityNotFound;
+                                if (w.components.getSingle(ent.*, C) != null) return error.ComponentAlreadyExists;
+                                const insert = try insertCommand(w.memtator.frame(), ent.*, default);
+                                try insert.run(insert.ptr, w);
+                            }
+                        }).execute,
                     });
                 }
+            }).run,
+            .remove = (struct {
+                fn run(world: *World, entity: Entity) EcsError!void {
+                    if (!world.isValid(entity)) return EcsError.EntityNotFound;
+                    if (world.components.getSingle(entity, C) == null) return EcsError.ComponentNotFound;
+                    const command = world.getCommands();
+                    const ptr = try command.frame_gpa.create(Entity);
+                    ptr.* = entity;
+                    try command.add(.{
+                        .ptr = ptr,
+                        .run = (struct {
+                            fn execute(ctx: *anyopaque, w: *World) EcsError!void {
+                                const ent: *Entity = @ptrCast(@alignCast(ctx));
+                                if (!w.isValid(ent.*)) return EcsError.EntityNotFound;
+                                if (w.components.getSingle(ent.*, C) == null) return EcsError.ComponentNotFound;
+                                const remove = try removeCommand(w.memtator.frame(), ent.*, C);
+                                try remove.run(remove.ptr, w);
+                            }
+                        }).execute,
+                    });
+                }
+            }).run,
+            .read = (struct {
+                fn run(world: *World, entity: Entity) ?*const anyopaque {
+                    return world.components.getSingle(entity, C);
+                }
+            }).run,
+            .write = (struct {
+                fn run(world: *World, entity: Entity) ?*anyopaque {
+                    return world.components.getSingleAndUpdate(world.world_tick, entity, C);
+                }
+            }).run,
+        });
+    }
 
-                info.batch_count = set.batch_count;
-                info.avg_ns = set.run_time_ns;
-                return info;
+    pub fn editorComponents(self: *const World) []const EditorComponent {
+        return self.editor_components.items;
+    }
+
+    /// get a resource by type
+    /// creates a default impl of the type and returns it. Type must have defaults!
+    pub fn getOrDefaultResource(self: *World, comptime R: type) EcsError!*R {
+        return try self.resources.getOrDefault(self.memtator.world(), R);
+    }
+
+    /// update tick
+    /// runs all remaining commands and resets the frame arena
+    pub fn update(self: *World) void {
+        self.flushCommands();
+        _ = self.memtator.resetFrame();
+        self.world_tick = self.world_tick +% 1;
+    }
+
+    pub const ComponentHeader = struct {
+        hash: u32,
+        name: []const u8,
+        size: usize,
+    };
+
+    pub const ResourceHeader = struct {
+        hash: u32,
+        name: []const u8,
+        size: usize,
+    };
+
+    pub const SceneWriteEvent = union(enum) {
+        begin_scene,
+        end_scene,
+        begin_entity: Entity,
+        end_entity: Entity,
+        begin_component: ComponentHeader,
+        end_component: ComponentHeader,
+        begin_resource: ResourceHeader,
+        end_resource: ResourceHeader,
+    };
+
+    pub const SceneReadEvent = union(enum) {
+        begin_scene,
+        end_scene,
+        begin_entity: Entity,
+        end_entity,
+        begin_component: ComponentHeader,
+        end_component,
+        begin_resource: ResourceHeader,
+        end_resource,
+    };
+
+    pub const SceneCodec = struct {
+        ptr: *anyopaque,
+        /// Owns all scene-level framing, names, delimiters, counts, and bytecode.
+        writeEvent: WriteEventFn,
+        readEvent: ReadEventFn,
+        /// Skips only the current component payload. ECS still consumes `end_component`.
+        skipComponentPayload: SkipEventFn,
+        /// Skips only the current resource payload. ECS still consumes `end_resource`.
+        skipResourcePayload: SkipResourceFn,
+
+        pub const WriteEventFn = *const fn (*anyopaque, SceneWriteEvent, *std.Io.Writer) anyerror!void;
+        pub const ReadEventFn = *const fn (*anyopaque, *std.Io.Reader) anyerror!SceneReadEvent;
+        pub const SkipEventFn = *const fn (*anyopaque, ComponentHeader, *std.Io.Reader) anyerror!void;
+        pub const SkipResourceFn = *const fn (*anyopaque, ResourceHeader, *std.Io.Reader) anyerror!void;
+    };
+
+    pub fn registerComponentCodec(
+        self: *World,
+        comptime C: type,
+        name: []const u8,
+        comptime serializeFn: *const fn (*const C, *std.Io.Writer) anyerror!void,
+        comptime deserializeFn: *const fn (*C, std.mem.Allocator, *std.Io.Reader) anyerror!void,
+    ) !void {
+        try self.components.registerCodec(self.memtator.world(), C, .{
+            .name = name,
+            .serialize = (struct {
+                fn run(ptr: *const anyopaque, w: *std.Io.Writer) anyerror!void {
+                    const comp: *const C = @ptrCast(@alignCast(ptr));
+                    try serializeFn(comp, w);
+                }
+            }).run,
+            .deserialize = (struct {
+                fn run(ptr: *anyopaque, allocator: std.mem.Allocator, r: *std.Io.Reader) anyerror!void {
+                    const comp: *C = @ptrCast(@alignCast(ptr));
+                    try deserializeFn(comp, allocator, r);
+                }
+            }).run,
+        });
+    }
+
+    pub fn registerResourceCodec(
+        self: *World,
+        comptime R: type,
+        name: []const u8,
+        comptime serializeFn: *const fn (*const R, *std.Io.Writer) anyerror!void,
+        comptime deserializeFn: *const fn (*R, std.mem.Allocator, *std.Io.Reader) anyerror!void,
+    ) !void {
+        try self.resources.registerCodec(self.memtator.world(), R, .{
+            .name = name,
+            .serialize = (struct {
+                fn run(ptr: *const anyopaque, w: *std.Io.Writer) anyerror!void {
+                    const res: *const R = @ptrCast(@alignCast(ptr));
+                    try serializeFn(res, w);
+                }
+            }).run,
+            .deserializeRegister = (struct {
+                fn run(reg: *ResourceRegistry(DefaultFlagInt), gpa: std.mem.Allocator, r: *std.Io.Reader) anyerror!void {
+                    var res: R = undefined;
+                    try deserializeFn(&res, gpa, r);
+                    try reg.register(gpa, res);
+                }
+            }).run,
+        });
+    }
+
+    pub fn importScene(self: *World, r: *std.Io.Reader, scene: SceneCodec) !void {
+        switch (try scene.readEvent(scene.ptr, r)) {
+            .begin_scene => {},
+            else => return error.MalformedScene,
+        }
+
+        var reading_resources = false;
+        while (true) {
+            switch (try scene.readEvent(scene.ptr, r)) {
+                .end_scene => return,
+                .begin_entity => |entity| {
+                    if (reading_resources) return error.MalformedScene;
+                    try self.importEntityAfterBegin(entity, r, scene);
+                },
+                .begin_resource => |header| {
+                    reading_resources = true;
+                    try self.importResourceAfterBegin(header, r, scene);
+                },
+                else => return error.MalformedScene,
+            }
+        }
+    }
+
+    pub fn importEntity(self: *World, entity: Entity, r: *std.Io.Reader, scene: SceneCodec) !void {
+        switch (try scene.readEvent(scene.ptr, r)) {
+            .begin_entity => try self.importEntityAfterBegin(entity, r, scene),
+            else => return error.MalformedScene,
+        }
+    }
+
+    fn importEntityAfterBegin(self: *World, entity: Entity, r: *std.Io.Reader, scene: SceneCodec) !void {
+        try self.claimEntityId(entity);
+
+        while (true) {
+            switch (try scene.readEvent(scene.ptr, r)) {
+                .end_entity => return,
+                .begin_component => |header| {
+                    const codec = self.components.codecs.get(header.hash) orelse {
+                        try scene.skipComponentPayload(scene.ptr, header, r);
+                        try self.readEndComponent(r, scene);
+                        continue;
+                    };
+                    const flag = self.components.component_flags.getFlagFromHash(header.hash) orelse {
+                        try scene.skipComponentPayload(scene.ptr, header, r);
+                        try self.readEndComponent(r, scene);
+                        continue;
+                    };
+                    const info = self.components.component_flags.getId(flag);
+                    if (header.size != 0 and header.size != info.size) return error.ComponentListMismatch;
+
+                    const raw = try self.allocComponentTemp(info.size, info.alignment);
+                    defer self.freeComponentTemp(raw, info.alignment);
+
+                    try codec.deserialize(raw.ptr, self.memtator.world(), r);
+                    try self.components.addRaw(self.memtator.world(), self.world_tick, entity, flag, raw);
+
+                    try self.readEndComponent(r, scene);
+                },
+                else => return error.MalformedScene,
+            }
+        }
+    }
+
+    fn importResourceAfterBegin(self: *World, header: ResourceHeader, r: *std.Io.Reader, scene: SceneCodec) !void {
+        const codec = self.resources.codecs.get(header.hash) orelse {
+            try scene.skipResourcePayload(scene.ptr, header, r);
+            try self.readEndResource(r, scene);
+            return;
+        };
+        const flag = self.resources.resource_flags.getFlagFromHash(header.hash) orelse {
+            try scene.skipResourcePayload(scene.ptr, header, r);
+            try self.readEndResource(r, scene);
+            return;
+        };
+        const info = self.resources.resource_flags.getId(flag);
+        if (header.size != 0 and header.size != info.size) return error.ResourceListMismatch;
+
+        try codec.deserializeRegister(&self.resources, self.memtator.world(), r);
+        try self.readEndResource(r, scene);
+    }
+
+    fn readEndComponent(_: *World, r: *std.Io.Reader, scene: SceneCodec) !void {
+        switch (try scene.readEvent(scene.ptr, r)) {
+            .end_component => {},
+            else => return error.MalformedScene,
+        }
+    }
+
+    fn readEndResource(_: *World, r: *std.Io.Reader, scene: SceneCodec) !void {
+        switch (try scene.readEvent(scene.ptr, r)) {
+            .end_resource => {},
+            else => return error.MalformedScene,
+        }
+    }
+
+    fn allocComponentTemp(self: *World, size: usize, alignment: usize) ![]u8 {
+        if (size == 0) return &.{};
+        const ptr = self.memtator.world().rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse return error.OutOfMemory;
+        return ptr[0..size];
+    }
+
+    fn freeComponentTemp(self: *World, bytes: []u8, alignment: usize) void {
+        if (bytes.len == 0) return;
+        self.memtator.world().rawFree(bytes, .fromByteUnits(alignment), @returnAddress());
+    }
+
+    pub fn exportScene(self: *World, w: *std.Io.Writer, scene: SceneCodec, comptime Ctag: type) !void {
+        try scene.writeEvent(scene.ptr, .begin_scene, w);
+
+        const q = try QueryF(struct { e: Entity }, .With(Ctag)).fromWorld(self);
+        var it = q.iter();
+
+        while (it.next()) |en| {
+            self.exportEntity(en.e, w, scene) catch |err| switch (err) {
+                error.EntityHasNoExportComponents => {},
+                else => |e| return e,
+            };
+        }
+
+        try self.exportResources(w, scene);
+        try scene.writeEvent(scene.ptr, .end_scene, w);
+    }
+
+    pub fn exportEntity(self: *const World, entity: Entity, w: *std.Io.Writer, scene: SceneCodec) !void {
+        const arch_id = self.components.entity_lookup.get(entity) orelse return error.EntityNotFound;
+        const arch = &self.components.archtypes.items[arch_id];
+        const entity_arch_index = arch.entity_lookup.get(entity).?;
+
+        var has_export_comps = false;
+        for (arch.columns.items) |*col| {
+            _ = self.components.codecs.get(col.hash) orelse continue;
+            has_export_comps = true;
+        }
+
+        if (!has_export_comps) return error.EntityHasNoExportComponents;
+
+        try scene.writeEvent(scene.ptr, .{ .begin_entity = entity }, w);
+
+        for (arch.columns.items) |*col| {
+            const codec = self.components.codecs.get(col.hash) orelse continue;
+            const raw = arch.getSingleRaw(entity_arch_index, col);
+            const header = ComponentHeader{
+                .hash = col.hash,
+                .name = codec.name,
+                .size = col.size,
+            };
+
+            try scene.writeEvent(scene.ptr, .{ .begin_component = header }, w);
+            try codec.serialize(raw.ptr, w);
+            try scene.writeEvent(scene.ptr, .{ .end_component = header }, w);
+        }
+
+        try scene.writeEvent(scene.ptr, .{ .end_entity = entity }, w);
+    }
+
+    pub fn exportResources(self: *const World, w: *std.Io.Writer, scene: SceneCodec) !void {
+        var it = self.resources.data.iterator();
+        while (it.next()) |entry| {
+            const hash = entry.key_ptr.*;
+            const codec = self.resources.codecs.get(hash) orelse continue;
+            const flag = self.resources.resource_flags.getFlagFromHash(hash) orelse continue;
+            const info = self.resources.resource_flags.getId(flag);
+            const header = ResourceHeader{
+                .hash = hash,
+                .name = codec.name,
+                .size = info.size,
+            };
+
+            try scene.writeEvent(scene.ptr, .{ .begin_resource = header }, w);
+            try codec.serialize(entry.value_ptr.ctx, w);
+            try scene.writeEvent(scene.ptr, .{ .end_resource = header }, w);
+        }
+    }
+
+    /// flush the command queue
+    /// not thread safe. Should be called between schedules
+    pub fn flushCommands(self: *World) void {
+        self.commands.runAllUnsafe(self);
+        self.world_tick +%= 1;
+    }
+
+    fn runDespawnHooks(self: *World, ent: Entity) EcsError!void {
+        const arch_id = self.components.entity_lookup.get(ent) orelse return;
+
+        // ----------------------------------------
+        // hook
+        const mask = self.components.archtypes.items[arch_id].mask;
+        const hook_mask = mask.intersectWith(self.hooks.has_despawn_hook);
+        var it = hook_mask.iterator();
+        while (it.next()) |flag| {
+            const ptr = self.components.getSingleOpaque(ent, flag).?;
+            try self.hooks.runDespawnHook(flag, ptr, ent, self);
+        }
+        // ----------------------------------------
+
+    }
+
+    fn despawn(self: *World, ent: Entity) EcsError!void {
+        if (!self.isValid(ent)) return;
+        try self.runDespawnHooks(ent);
+        try self.components.despawn(self.memtator.world(), ent);
+        self.relations.removeEntity(ent);
+        self.stable_entities.unbind(ent);
+        try self.entities.unused.append(self.memtator.world(), ent);
+    }
+
+    /// total used entities
+    pub fn entityCount(self: *World) usize {
+        return @intCast(self.components.entity_lookup.count());
+    }
+
+    /// add a plugin. Any struct that implements a `plugin(app:*App) !void` is considered a plugin.
+    pub fn addPlugin(self: *World, mod: type) !void {
+        try mod.plugin(self);
+    }
+
+    /// threadsafe next entity id
+    pub fn nextEntityId(self: *World) Entity {
+        self.entities.entity_mutex.lockUncancelable(self.io);
+        defer self.entities.entity_mutex.unlock(self.io);
+
+        if (self.entities.unused.items.len > 0) {
+            var ent = self.entities.unused.pop().?;
+            ent.incGen();
+            return ent;
+        } else {
+            const ent = Entity.new(self.entities.count + 1); // avoid using 0 which is our .placeholder
+            self.entities.count += 1;
+            return ent;
+        }
+    }
+
+    /// Claim a specific entity id for use. Despawns any existing entity
+    /// occupying the same slot first.
+    pub fn claimEntityId(self: *World, entity: Entity) EcsError!void {
+        if (self.liveEntityWithId(entity.id())) |live_entity| {
+            try self.despawn(live_entity);
+        }
+
+        self.entities.entity_mutex.lockUncancelable(self.io);
+        defer self.entities.entity_mutex.unlock(self.io);
+
+        const idx = entity.id();
+
+        // remove from unused pool
+        var i: usize = 0;
+        while (i < self.entities.unused.items.len) {
+            if (self.entities.unused.items[i].id() == idx) {
+                _ = self.entities.unused.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+
+        // extend count if needed, filling gaps into unused
+        if (idx > self.entities.count) {
+            var gap: u32 = self.entities.count + 1;
+            while (gap < idx) : (gap += 1) {
+                try self.entities.unused.append(self.memtator.world(), Entity.new(gap));
+            }
+            self.entities.count = idx;
+        }
+    }
+
+    fn liveEntityWithId(self: *World, idx: u32) ?Entity {
+        var it = self.components.entity_lookup.iterator();
+        while (it.next()) |entry| {
+            if (entry.key_ptr.id() == idx) return entry.key_ptr.*;
+        }
+        return null;
+    }
+
+    /// main system scheduler
+    pub const SystemRegistry = struct {
+        // --------------------------
+        systems: std.AutoHashMapUnmanaged(SystemID, OpaqueSystem) = .empty,
+        locals: std.AutoHashMapUnmanaged(SystemID, LocalRegistry(DefaultFlagInt)) = .empty,
+        system_ids: std.AutoHashMapUnmanaged(usize, SystemID) = .empty,
+        signature_history: std.AutoHashMapUnmanaged(u32, SignatureHistory) = .empty,
+        schedule_order: std.AutoHashMapUnmanaged(ScheduleID, Schedule) = .empty,
+        // --------------------------
+
+        const Self = @This();
+        const LocalRegistry = ResourceRegistry;
+        pub const ConditionFn = *const fn (*World, *LocalRegistry(DefaultFlagInt)) EcsError!bool;
+        pub const SystemFn = *const fn (*anyopaque, *World, *LocalRegistry(DefaultFlagInt), u32) EcsError!void;
+        pub const SystemID = u32;
+        const TypeID = u32;
+        const SystemIndex = u32;
+        const SetIndex = u32;
+        const ScheduleID = struct {
+            type_id: TypeID,
+            value: u32,
+
+            pub fn from(schedule: anytype) ScheduleID {
+                const T = @TypeOf(schedule);
+                if (@typeInfo(T) != .@"enum") {
+                    @compileError("Schedule must be an enum");
+                }
+
+                const backingInt = @backingInt(schedule);
+                return .{
+                    .type_id = hashType(T),
+                    .value = switch (@typeInfo(@TypeOf(backingInt))) {
+                        .int => |info| if (info.signedness == .signed)
+                            @bitCast(@as(i32, backingInt))
+                        else
+                            @intCast(backingInt),
+                        else => unreachable,
+                    },
+                };
+            }
+        };
+
+        const SetID = struct {
+            type_id: TypeID,
+            value: u32,
+
+            pub fn from(set_value: anytype) SetID {
+                const T = @TypeOf(set_value);
+                if (@typeInfo(T) != .@"enum") {
+                    @compileError("System sets must be enum values");
+                }
+
+                const backingInt = @backingInt(set_value);
+                return .{
+                    .type_id = hashType(T),
+                    .value = switch (@typeInfo(@TypeOf(backingInt))) {
+                        .int => |info| if (info.signedness == .signed)
+                            @bitCast(@as(i32, backingInt))
+                        else
+                            @intCast(backingInt),
+                        else => unreachable,
+                    },
+                };
             }
 
-            fn optionSetCount(comptime options: anytype) usize {
-                const T = @TypeOf(options);
-                const info = @typeInfo(T);
-                if (info != .@"struct") @compileError("system options must be a struct");
-                const struct_info = info.@"struct";
-                if (struct_info.is_tuple) {
-                    if (struct_info.field_names.len != 0) @compileError("system options must be a struct");
-                    return 0;
-                }
-                inline for (struct_info.field_names) |name| {
-                    if (!std.mem.eql(u8, name, "condition") and !std.mem.eql(u8, name, "sets")) {
-                        @compileError(cprint("unknown system option `{s}`", .{name}));
+            fn eql(lhs: SetID, rhs: SetID) bool {
+                return lhs.type_id == rhs.type_id and lhs.value == rhs.value;
+            }
+        };
+
+        const OrderEdge = struct {
+            before: SetID,
+            after: SetID,
+            before_debug: []const u8,
+            after_debug: []const u8,
+        };
+
+        const SetEntry = struct {
+            id: SetID,
+            debug: []const u8,
+            members: std.ArrayList(SystemIndex) = .empty,
+            successors: std.ArrayList(SetIndex) = .empty,
+        };
+
+        const ScheduledSystem = struct {
+            id: SystemID,
+            index: SystemIndex,
+            deps: ?std.ArrayList(SystemIndex) = null,
+            dependents: std.ArrayList(SystemIndex) = .empty,
+            sets: std.ArrayList(SetIndex) = .empty,
+        };
+
+        const SignatureHistory = struct {
+            first_address: usize,
+            first_id: SystemID,
+            multiple: bool = false,
+        };
+
+        /// a system's mem representation
+        pub const OpaqueSystem = struct {
+            access: Access(DefaultFlagInt),
+            ptr: *anyopaque,
+            run: SystemRegistry.SystemFn,
+            condition: ?SystemRegistry.ConditionFn = null,
+            signature_hash: u32,
+            debug: []u8,
+            run_time_ns: i128 = 0,
+            batch_id: usize = 0,
+            last_run_tick: u32 = 0,
+        };
+
+        pub const Schedule = struct {
+            systems: std.ArrayList(ScheduledSystem) = .empty,
+            sets: std.ArrayList(SetEntry) = .empty,
+            set_map: std.AutoHashMapUnmanaged(SetID, SetIndex) = .empty,
+            batch_count: usize = 0,
+            run_time_ns: i128 = 0,
+        };
+
+        pub fn init(_: std.mem.Allocator) !Self {
+            return .{};
+        }
+
+        /// hot-reload teardown: frees systems and schedule order, keeps `locals` and
+        /// system identities so re-registered functions reattach their locals
+        /// (`OnEnter` observers, `kn.Local` state) and keep their switch IDs.
+        pub fn clear(self: *Self, gpa: std.mem.Allocator) void {
+            var systemDebugIterator = self.systems.iterator();
+            while (systemDebugIterator.next()) |systemEntry| {
+                gpa.free(systemEntry.value_ptr.debug);
+            }
+            self.systems.deinit(gpa);
+            self.systems = .empty;
+            var scheduleIterator = self.schedule_order.iterator();
+            while (scheduleIterator.next()) |scheduleEntry| {
+                const schedule = scheduleEntry.value_ptr;
+                for (schedule.systems.items) |*scheduledSystemEntry| {
+                    if (scheduledSystemEntry.deps) |*dependencyList| {
+                        dependencyList.deinit(gpa);
                     }
+                    scheduledSystemEntry.dependents.deinit(gpa);
+                    scheduledSystemEntry.sets.deinit(gpa);
                 }
-                if (@hasField(T, "sets")) {
-                    const sets_info = @typeInfo(@TypeOf(options.sets));
-                    if (sets_info != .@"struct") @compileError("`.sets` must be a tuple of enum values");
-                    const sets_struct = sets_info.@"struct";
-                    if (!sets_struct.is_tuple) @compileError("`.sets` must be a tuple of enum values");
-                    return sets_struct.field_names.len;
+                schedule.systems.deinit(gpa);
+                for (schedule.sets.items) |*setEntry| {
+                    setEntry.members.deinit(gpa);
+                    setEntry.successors.deinit(gpa);
                 }
+                schedule.sets.deinit(gpa);
+                schedule.set_map.deinit(gpa);
+            }
+            self.schedule_order.deinit(gpa);
+            self.schedule_order = .empty;
+        }
+
+        /// full teardown: `clear` plus per-system locals
+        pub fn releaseAllSystemRegistryMemory(self: *Self, gpa: std.mem.Allocator) void {
+            self.clear(gpa);
+            var localRegistryIterator = self.locals.iterator();
+            while (localRegistryIterator.next()) |localRegistryEntry| {
+                localRegistryEntry.value_ptr.deinit(gpa);
+            }
+            self.locals.deinit(gpa);
+            self.locals = .empty;
+            self.system_ids.deinit(gpa);
+            self.system_ids = .empty;
+            self.signature_history.deinit(gpa);
+            self.signature_history = .empty;
+        }
+
+        pub fn getScheduleTime(self: *SystemRegistry, schedule: anytype) i128 {
+            comptime {
+                if (@typeInfo(@TypeOf(schedule)) != .@"enum") @compileError("schedule needs to be of type enum");
+            }
+            const set = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return 0;
+            return set.run_time_ns;
+        }
+
+        /// Extracting the original function path from the return type.
+        inline fn extractFnName(comptime func: anytype) []const u8 {
+            if (!@inComptime()) @compileError("lol");
+            const fn_type = @typeInfo(@TypeOf(func)).pointer.child;
+            const info = @typeInfo(fn_type);
+            const ret_str: []const u8 = @typeName(info.@"fn".return_type.?);
+
+            return comptime blk: {
+                if (ret_str.len <= 28) {
+                    // TODO: this is a bug, same name, same hash, same locals
+                    break :blk "anonym";
+                }
+
+                const fstr = ret_str[28..]; // constrained by system signature, won't move
+                var c: u32 = 0;
+                while (fstr[c] != ')') {
+                    c += 1;
+                }
+                break :blk fstr[0..c];
+            };
+        }
+
+        const ScheduleStats = struct {
+            pub const InfoEntry = struct {
+                batch_id: usize,
+                name: []u8,
+                avg_ns: i128,
+            };
+            avg_ns: i128 = 0,
+            batch_count: usize = 0,
+            batches: std.ArrayList(InfoEntry) = .empty,
+        };
+
+        pub fn scheduleInfo(self: *const Self, gpa: std.mem.Allocator, schedule: anytype) !ScheduleStats {
+            const set: *Schedule = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return error.NotFound;
+            var info = ScheduleStats{};
+
+            for (set.systems.items) |*en| {
+                const sys = self.systems.getPtr(en.id) orelse continue;
+                try info.batches.append(gpa, .{
+                    .batch_id = sys.batch_id,
+                    .name = sys.debug,
+                    .avg_ns = sys.run_time_ns,
+                });
+            }
+
+            info.batch_count = set.batch_count;
+            info.avg_ns = set.run_time_ns;
+            return info;
+        }
+
+        fn optionSetCount(comptime options: anytype) usize {
+            const T = @TypeOf(options);
+            const info = @typeInfo(T);
+            if (info != .@"struct") @compileError("system options must be a struct");
+            const struct_info = info.@"struct";
+            if (struct_info.is_tuple) {
+                if (struct_info.field_names.len != 0) @compileError("system options must be a struct");
                 return 0;
             }
-
-            fn optionCondition(comptime options: anytype) ?ConditionFn {
-                if (!@hasField(@TypeOf(options), "condition")) return null;
-                const value = options.condition;
-                const T = @TypeOf(value);
-                if (T == @TypeOf(null)) return null;
-                switch (@typeInfo(T)) {
-                    .optional => {
-                        if (value) |actual| {
-                            if (@TypeOf(actual) != ConditionFn) @compileError("`.condition` must be a system condition function");
-                            return actual;
-                        }
-                        return null;
-                    },
-                    .pointer => {
-                        if (T != ConditionFn) @compileError("`.condition` must be a system condition function");
-                        return value;
-                    },
-                    else => @compileError("`.condition` must be a system condition function or null"),
+            inline for (struct_info.field_names) |name| {
+                if (!std.mem.eql(u8, name, "condition") and !std.mem.eql(u8, name, "sets")) {
+                    @compileError(cprint("unknown system option `{s}`", .{name}));
                 }
             }
-
-            fn containsSetIndex(items: []const SetIndex, value: SetIndex) bool {
-                for (items) |item| {
-                    if (item == value) return true;
-                }
-                return false;
+            if (@hasField(T, "sets")) {
+                const sets_info = @typeInfo(@TypeOf(options.sets));
+                if (sets_info != .@"struct") @compileError("`.sets` must be a tuple of enum values");
+                const sets_struct = sets_info.@"struct";
+                if (!sets_struct.is_tuple) @compileError("`.sets` must be a tuple of enum values");
+                return sets_struct.field_names.len;
             }
+            return 0;
+        }
 
-            fn getOrCreateSet(
-                gpa: std.mem.Allocator,
-                schedule: *Schedule,
-                id: SetID,
-                debug: []const u8,
-            ) EcsError!SetIndex {
-                if (schedule.set_map.get(id)) |index| return index;
-                const index: SetIndex = @intCast(schedule.sets.items.len);
-                try schedule.sets.append(gpa, .{ .id = id, .debug = debug });
-                errdefer schedule.sets.items.len -= 1;
-                try schedule.set_map.put(gpa, id, index);
-                return index;
+        fn optionCondition(comptime options: anytype) ?ConditionFn {
+            if (!@hasField(@TypeOf(options), "condition")) return null;
+            const value = options.condition;
+            const T = @TypeOf(value);
+            if (T == @TypeOf(null)) return null;
+            switch (@typeInfo(T)) {
+                .optional => {
+                    if (value) |actual| {
+                        if (@TypeOf(actual) != ConditionFn) @compileError("`.condition` must be a system condition function");
+                        return actual;
+                    }
+                    return null;
+                },
+                .pointer => {
+                    if (T != ConditionFn) @compileError("`.condition` must be a system condition function");
+                    return value;
+                },
+                else => @compileError("`.condition` must be a system condition function or null"),
             }
+        }
 
-            fn systemCount(comptime system: anytype) usize {
-                const info = @typeInfo(@TypeOf(system));
-                switch (info) {
-                    .@"struct" => |struct_info| {
-                        if (!struct_info.is_tuple) @compileError("system must be a function, tuple or Chain");
-                        return struct_info.field_names.len;
-                    },
-                    .type => {
-                        if (!@hasDecl(system, "_is_chain")) @compileError("system must be a function, tuple or Chain");
-                        const inner_info = @typeInfo(@TypeOf(system.inner));
-                        if (inner_info != .@"struct") @compileError("`Chain` expects a tuple");
-                        const inner_struct = inner_info.@"struct";
-                        if (!inner_struct.is_tuple) @compileError("`Chain` expects a tuple");
-                        comptime var count: usize = 0;
-                        inline for (system.inner) |field| {
-                            const field_info = @typeInfo(@TypeOf(field));
-                            if (field_info == .@"struct") {
-                                const field_struct = field_info.@"struct";
-                                if (field_struct.is_tuple) {
-                                    count += field_struct.field_names.len;
-                                    continue;
-                                }
+        fn containsSetIndex(items: []const SetIndex, value: SetIndex) bool {
+            for (items) |item| {
+                if (item == value) return true;
+            }
+            return false;
+        }
+
+        fn getOrCreateSet(
+            gpa: std.mem.Allocator,
+            schedule: *Schedule,
+            id: SetID,
+            debug: []const u8,
+        ) EcsError!SetIndex {
+            if (schedule.set_map.get(id)) |index| return index;
+            const index: SetIndex = @intCast(schedule.sets.items.len);
+            try schedule.sets.append(gpa, .{ .id = id, .debug = debug });
+            errdefer schedule.sets.items.len -= 1;
+            try schedule.set_map.put(gpa, id, index);
+            return index;
+        }
+
+        fn systemCount(comptime system: anytype) usize {
+            const info = @typeInfo(@TypeOf(system));
+            switch (info) {
+                .@"struct" => |struct_info| {
+                    if (!struct_info.is_tuple) @compileError("system must be a function, tuple or Chain");
+                    return struct_info.field_names.len;
+                },
+                .type => {
+                    if (!@hasDecl(system, "_is_chain")) @compileError("system must be a function, tuple or Chain");
+                    const inner_info = @typeInfo(@TypeOf(system.inner));
+                    if (inner_info != .@"struct") @compileError("`Chain` expects a tuple");
+                    const inner_struct = inner_info.@"struct";
+                    if (!inner_struct.is_tuple) @compileError("`Chain` expects a tuple");
+                    comptime var count: usize = 0;
+                    inline for (system.inner) |field| {
+                        const field_info = @typeInfo(@TypeOf(field));
+                        if (field_info == .@"struct") {
+                            const field_struct = field_info.@"struct";
+                            if (field_struct.is_tuple) {
+                                count += field_struct.field_names.len;
+                                continue;
                             }
-                            count += 1;
                         }
-                        return count;
-                    },
-                    else => return 1,
+                        count += 1;
+                    }
+                    return count;
+                },
+                else => return 1,
+            }
+        }
+
+        fn registerOne(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            app: *App,
+            schedule: *Schedule,
+            comptime func: anytype,
+            comptime condition_fn: ?ConditionFn,
+            comptime set_ids: anytype,
+            comptime set_debugs: anytype,
+            deps: []const SystemIndex,
+        ) EcsError!SystemIndex {
+            const id = try self.putSystem(gpa, app, func, condition_fn);
+            const system_index: SystemIndex = @intCast(schedule.systems.items.len);
+            schedule.systems.appendAssumeCapacity(.{ .id = id, .index = system_index });
+
+            if (deps.len > 0) {
+                var dependency_list = try std.ArrayList(SystemIndex).initCapacity(gpa, deps.len);
+                dependency_list.appendSliceAssumeCapacity(deps);
+                schedule.systems.items[system_index].deps = dependency_list;
+                for (deps) |dep_index| {
+                    try schedule.systems.items[dep_index].dependents.append(gpa, system_index);
                 }
             }
 
-            fn registerOne(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                app: *App(desc),
-                schedule: *Schedule,
-                comptime func: anytype,
-                comptime condition_fn: ?ConditionFn,
-                comptime set_ids: anytype,
-                comptime set_debugs: anytype,
-                deps: []const SystemIndex,
-            ) EcsError!SystemIndex {
-                const id = try self.putSystem(gpa, app, func, condition_fn);
-                const system_index: SystemIndex = @intCast(schedule.systems.items.len);
-                schedule.systems.appendAssumeCapacity(.{ .id = id, .index = system_index });
-
-                if (deps.len > 0) {
-                    var dependency_list = try std.ArrayList(SystemIndex).initCapacity(gpa, deps.len);
-                    dependency_list.appendSliceAssumeCapacity(deps);
-                    schedule.systems.items[system_index].deps = dependency_list;
-                    for (deps) |dep_index| {
-                        try schedule.systems.items[dep_index].dependents.append(gpa, system_index);
-                    }
+            for (set_ids, 0..) |set_id, set_pos| {
+                const set_index = try getOrCreateSet(gpa, schedule, set_id, set_debugs[set_pos]);
+                if (!containsSetIndex(schedule.systems.items[system_index].sets.items, set_index)) {
+                    try schedule.systems.items[system_index].sets.append(gpa, set_index);
+                    try schedule.sets.items[set_index].members.append(gpa, system_index);
                 }
-
-                for (set_ids, 0..) |set_id, set_pos| {
-                    const set_index = try getOrCreateSet(gpa, schedule, set_id, set_debugs[set_pos]);
-                    if (!containsSetIndex(schedule.systems.items[system_index].sets.items, set_index)) {
-                        try schedule.systems.items[system_index].sets.append(gpa, set_index);
-                        try schedule.sets.items[set_index].members.append(gpa, system_index);
-                    }
-                }
-
-                return system_index;
             }
 
-            fn rollbackAddedSystems(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                schedule: *Schedule,
-                old_system_count: usize,
-                old_set_count: usize,
-            ) void {
-                for (schedule.systems.items[old_system_count..]) |*entry| {
-                    if (entry.deps) |*dependency_list| dependency_list.deinit(gpa);
-                    entry.dependents.deinit(gpa);
-                    entry.sets.deinit(gpa);
-                    if (self.systems.getPtr(entry.id)) |sys| {
-                        gpa.free(sys.debug);
-                        _ = self.systems.remove(entry.id);
+            return system_index;
+        }
+
+        fn rollbackAddedSystems(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            schedule: *Schedule,
+            old_system_count: usize,
+            old_set_count: usize,
+        ) void {
+            for (schedule.systems.items[old_system_count..]) |*entry| {
+                if (entry.deps) |*dependency_list| dependency_list.deinit(gpa);
+                entry.dependents.deinit(gpa);
+                entry.sets.deinit(gpa);
+                if (self.systems.getPtr(entry.id)) |sys| {
+                    gpa.free(sys.debug);
+                    _ = self.systems.remove(entry.id);
+                }
+            }
+            schedule.systems.items.len = old_system_count;
+
+            for (schedule.sets.items[0..old_set_count]) |*set_entry| {
+                var keep: usize = 0;
+                for (set_entry.members.items) |member| {
+                    if (member < old_system_count) {
+                        set_entry.members.items[keep] = member;
+                        keep += 1;
                     }
                 }
-                schedule.systems.items.len = old_system_count;
+                set_entry.members.items.len = keep;
+            }
+            for (schedule.sets.items[old_set_count..]) |*set_entry| {
+                _ = schedule.set_map.remove(set_entry.id);
+                set_entry.members.deinit(gpa);
+                set_entry.successors.deinit(gpa);
+            }
+            schedule.sets.items.len = old_set_count;
+        }
 
-                for (schedule.sets.items[0..old_set_count]) |*set_entry| {
-                    var keep: usize = 0;
-                    for (set_entry.members.items) |member| {
-                        if (member < old_system_count) {
-                            set_entry.members.items[keep] = member;
-                            keep += 1;
+        pub fn addWithOptions(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            app: *App,
+            schedule: anytype,
+            comptime system: anytype,
+            comptime options: anytype,
+        ) EcsError!void {
+            const set_count = comptime optionSetCount(options);
+            const config = comptime blk: {
+                var set_ids: [set_count]SetID = undefined;
+                var set_debugs: [set_count][]const u8 = undefined;
+                if (@hasField(@TypeOf(options), "sets")) {
+                    for (options.sets, 0..) |set_value, i| {
+                        set_ids[i] = SetID.from(set_value);
+                        set_debugs[i] = @tagName(set_value);
+                    }
+                }
+                break :blk .{
+                    .condition = optionCondition(options),
+                    .set_ids = set_ids,
+                    .set_debugs = set_debugs,
+                };
+            };
+            return self.addInternal(
+                gpa,
+                app,
+                schedule,
+                system,
+                config.condition,
+                config.set_ids,
+                config.set_debugs,
+            );
+        }
+
+        fn addInternal(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            app: *App,
+            schedule: anytype,
+            comptime system: anytype,
+            comptime condition_fn: ?ConditionFn,
+            comptime set_ids: anytype,
+            comptime set_debugs: anytype,
+        ) EcsError!void {
+            const system_count = comptime systemCount(system);
+            const schedule_key = ScheduleID.from(schedule);
+            const schedule_result = try self.schedule_order.getOrPut(gpa, schedule_key);
+            const created_schedule = !schedule_result.found_existing;
+            if (created_schedule) schedule_result.value_ptr.* = .{};
+            const schedule_ptr = schedule_result.value_ptr;
+            const old_system_count = schedule_ptr.systems.items.len;
+            const old_set_count = schedule_ptr.sets.items.len;
+
+            errdefer {
+                self.rollbackAddedSystems(gpa, schedule_ptr, old_system_count, old_set_count);
+                if (created_schedule) {
+                    schedule_ptr.systems.deinit(gpa);
+                    schedule_ptr.sets.deinit(gpa);
+                    schedule_ptr.set_map.deinit(gpa);
+                    schedule_ptr.* = .{};
+                    _ = self.schedule_order.remove(schedule_key);
+                }
+            }
+
+            try schedule_ptr.systems.ensureUnusedCapacity(gpa, system_count);
+            try schedule_ptr.sets.ensureUnusedCapacity(gpa, system_count * set_ids.len);
+            try schedule_ptr.set_map.ensureUnusedCapacity(gpa, @intCast(system_count * set_ids.len));
+            try self.systems.ensureUnusedCapacity(gpa, system_count);
+            try self.locals.ensureUnusedCapacity(gpa, system_count);
+            try self.system_ids.ensureUnusedCapacity(gpa, system_count);
+            try self.signature_history.ensureUnusedCapacity(gpa, system_count);
+
+            const info = @typeInfo(@TypeOf(system));
+            switch (info) {
+                .@"struct" => |struct_info| {
+                    if (!struct_info.is_tuple) @compileError("system must be a function, tuple or Chain");
+                    inline for (system) |func| {
+                        _ = try self.registerOne(gpa, app, schedule_ptr, func, condition_fn, set_ids, set_debugs, &.{});
+                    }
+                },
+                .type => {
+                    if (!@hasDecl(system, "_is_chain")) @compileError("system must be a function, tuple or Chain");
+                    var accumulated: std.ArrayList(SystemIndex) = .empty;
+                    defer accumulated.deinit(gpa);
+                    var stage: std.ArrayList(SystemIndex) = .empty;
+                    defer stage.deinit(gpa);
+
+                    inline for (system.inner) |field| {
+                        const field_info = @typeInfo(@TypeOf(field));
+                        if (field_info == .@"struct" and field_info.@"struct".is_tuple) {
+                            const stage_deps = accumulated.items;
+                            stage.clearRetainingCapacity();
+                            inline for (field) |func| {
+                                const index = try self.registerOne(gpa, app, schedule_ptr, func, condition_fn, set_ids, set_debugs, stage_deps);
+                                try stage.append(gpa, index);
+                            }
+                            try accumulated.appendSlice(gpa, stage.items);
+                        } else {
+                            const index = try self.registerOne(gpa, app, schedule_ptr, field, condition_fn, set_ids, set_debugs, accumulated.items);
+                            try accumulated.append(gpa, index);
                         }
                     }
-                    set_entry.members.items.len = keep;
+                },
+                else => {
+                    _ = try self.registerOne(gpa, app, schedule_ptr, system, condition_fn, set_ids, set_debugs, &.{});
+                },
+            }
+
+            try validateSchedule(schedule_ptr, gpa);
+            self.commitSystemIdentities(schedule_ptr, old_system_count);
+
+            for (schedule_ptr.systems.items[old_system_count..]) |entry| {
+                if (!self.locals.contains(entry.id)) {
+                    self.locals.putAssumeCapacity(entry.id, .{});
                 }
-                for (schedule.sets.items[old_set_count..]) |*set_entry| {
-                    _ = schedule.set_map.remove(set_entry.id);
+            }
+        }
+
+        pub fn add(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            app: *App,
+            schedule: anytype,
+            comptime system: anytype,
+            comptime condition_fn: ?ConditionFn,
+        ) EcsError!void {
+            return self.addInternal(gpa, app, schedule, system, condition_fn, @as([0]SetID, .{}), @as([0][]const u8, .{}));
+        }
+
+        fn validateSchedule(schedule: *const Schedule, gpa: std.mem.Allocator) EcsError!void {
+            const system_count = schedule.systems.items.len;
+            const set_count = schedule.sets.items.len;
+            const node_count = system_count + 2 * set_count;
+            if (node_count == 0) return;
+
+            const pending = try gpa.alloc(usize, node_count);
+            defer gpa.free(pending);
+            @memset(pending, 0);
+            const slot_to_position = try gpa.alloc(usize, system_count);
+            defer gpa.free(slot_to_position);
+            for (schedule.systems.items, 0..) |entry, position| {
+                slot_to_position[entry.index] = position;
+            }
+
+            for (schedule.systems.items) |entry| {
+                var count: usize = entry.sets.items.len;
+                if (entry.deps) |deps| count += deps.items.len;
+                pending[entry.index] = count;
+            }
+            for (schedule.sets.items, 0..) |set_entry, set_index| {
+                const start = system_count + 2 * set_index;
+                pending[start] = 0;
+                pending[start + 1] = 1 + set_entry.members.items.len;
+            }
+            for (schedule.sets.items) |set_entry| {
+                for (set_entry.successors.items) |after| {
+                    pending[system_count + 2 * @as(usize, after)] += 1;
+                }
+            }
+
+            var queue: std.ArrayList(usize) = .empty;
+            defer queue.deinit(gpa);
+            try queue.ensureTotalCapacity(gpa, node_count);
+            for (pending, 0..) |count, node| {
+                if (count == 0) queue.appendAssumeCapacity(node);
+            }
+
+            var processed: usize = 0;
+            var head: usize = 0;
+            while (head < queue.items.len) : (head += 1) {
+                const node = queue.items[head];
+                processed += 1;
+                if (node < system_count) {
+                    const entry = &schedule.systems.items[slot_to_position[node]];
+                    for (entry.dependents.items) |dependent| {
+                        decrementAndQueue(pending, &queue, dependent);
+                    }
+                    for (entry.sets.items) |set_index| {
+                        decrementAndQueue(pending, &queue, system_count + 2 * @as(usize, set_index) + 1);
+                    }
+                } else {
+                    const virtual_index = node - system_count;
+                    const set_index = virtual_index / 2;
+                    if (virtual_index % 2 == 0) {
+                        for (schedule.sets.items[set_index].members.items) |member| {
+                            decrementAndQueue(pending, &queue, member);
+                        }
+                        decrementAndQueue(pending, &queue, node + 1);
+                    } else {
+                        for (schedule.sets.items[set_index].successors.items) |after| {
+                            decrementAndQueue(pending, &queue, system_count + 2 * @as(usize, after));
+                        }
+                    }
+                }
+            }
+            if (processed != node_count) return EcsError.SystemDependencyCycle;
+        }
+
+        fn decrementAndQueue(pending: []usize, queue: *std.ArrayList(usize), node: usize) void {
+            assert(pending[node] > 0);
+            pending[node] -= 1;
+            if (pending[node] == 0) queue.appendAssumeCapacity(node);
+        }
+
+        fn applySetOrders(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            schedule: anytype,
+            edges: []const OrderEdge,
+        ) EcsError!void {
+            if (edges.len == 0) return;
+            for (edges) |edge| {
+                if (SetID.eql(edge.before, edge.after)) return EcsError.SystemDependencyCycle;
+            }
+
+            const schedule_key = ScheduleID.from(schedule);
+            const schedule_result = try self.schedule_order.getOrPut(gpa, schedule_key);
+            const created_schedule = !schedule_result.found_existing;
+            if (created_schedule) schedule_result.value_ptr.* = .{};
+            const schedule_ptr = schedule_result.value_ptr;
+            const old_set_count = schedule_ptr.sets.items.len;
+
+            var added_sources: std.ArrayList(SetIndex) = .empty;
+            defer added_sources.deinit(gpa);
+
+            errdefer {
+                var i = added_sources.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const source = added_sources.items[i];
+                    _ = schedule_ptr.sets.items[source].successors.pop();
+                }
+                for (schedule_ptr.sets.items[old_set_count..]) |*set_entry| {
+                    _ = schedule_ptr.set_map.remove(set_entry.id);
                     set_entry.members.deinit(gpa);
                     set_entry.successors.deinit(gpa);
                 }
-                schedule.sets.items.len = old_set_count;
+                schedule_ptr.sets.items.len = old_set_count;
+                if (created_schedule) {
+                    schedule_ptr.systems.deinit(gpa);
+                    schedule_ptr.sets.deinit(gpa);
+                    schedule_ptr.set_map.deinit(gpa);
+                    schedule_ptr.* = .{};
+                    _ = self.schedule_order.remove(schedule_key);
+                }
             }
 
-            pub fn addWithOptions(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                app: *App(desc),
-                schedule: anytype,
-                comptime system: anytype,
-                comptime options: anytype,
-            ) EcsError!void {
-                const set_count = comptime optionSetCount(options);
-                const config = comptime blk: {
-                    var set_ids: [set_count]SetID = undefined;
-                    var set_debugs: [set_count][]const u8 = undefined;
-                    if (@hasField(@TypeOf(options), "sets")) {
-                        for (options.sets, 0..) |set_value, i| {
-                            set_ids[i] = SetID.from(set_value);
-                            set_debugs[i] = @tagName(set_value);
-                        }
-                    }
-                    break :blk .{
-                        .condition = optionCondition(options),
-                        .set_ids = set_ids,
-                        .set_debugs = set_debugs,
-                    };
+            try added_sources.ensureTotalCapacity(gpa, edges.len);
+            for (edges) |edge| {
+                const before = try getOrCreateSet(gpa, schedule_ptr, edge.before, edge.before_debug);
+                const after = try getOrCreateSet(gpa, schedule_ptr, edge.after, edge.after_debug);
+                if (containsSetIndex(schedule_ptr.sets.items[before].successors.items, after)) continue;
+                try schedule_ptr.sets.items[before].successors.append(gpa, after);
+                added_sources.appendAssumeCapacity(before);
+            }
+
+            try validateSchedule(schedule_ptr, gpa);
+        }
+
+        pub fn orderSets(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            schedule: anytype,
+            comptime first: anytype,
+            relation: SetRelation,
+            comptime second: anytype,
+        ) EcsError!void {
+            const first_id = SetID.from(first);
+            const second_id = SetID.from(second);
+            const first_debug = comptime @tagName(first);
+            const second_debug = comptime @tagName(second);
+            const edge = if (relation == .before)
+                OrderEdge{ .before = first_id, .after = second_id, .before_debug = first_debug, .after_debug = second_debug }
+            else
+                OrderEdge{ .before = second_id, .after = first_id, .before_debug = second_debug, .after_debug = first_debug };
+            const edges = [_]OrderEdge{edge};
+            try self.applySetOrders(gpa, schedule, &edges);
+        }
+
+        pub fn chainSets(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            schedule: anytype,
+            comptime sets: anytype,
+        ) EcsError!void {
+            const info = @typeInfo(@TypeOf(sets));
+            if (info != .@"struct") @compileError("`chainSets` expects a tuple of enum values");
+            const tuple_info = info.@"struct";
+            if (!tuple_info.is_tuple) @compileError("`chainSets` expects a tuple of enum values");
+            const count = tuple_info.field_names.len;
+            if (count == 0) return;
+            if (count == 1) {
+                _ = SetID.from(sets[0]);
+                return;
+            }
+            var edges: [count - 1]OrderEdge = undefined;
+            inline for (0..count - 1) |i| {
+                const before = sets[i];
+                const after = sets[i + 1];
+                edges[i] = .{
+                    .before = SetID.from(before),
+                    .after = SetID.from(after),
+                    .before_debug = @tagName(before),
+                    .after_debug = @tagName(after),
                 };
-                return self.addInternal(
-                    gpa,
-                    app,
-                    schedule,
-                    system,
-                    config.condition,
-                    config.set_ids,
-                    config.set_debugs,
-                );
             }
+            try self.applySetOrders(gpa, schedule, &edges);
+        }
 
-            fn addInternal(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                app: *App(desc),
-                schedule: anytype,
-                comptime system: anytype,
-                comptime condition_fn: ?ConditionFn,
-                comptime set_ids: anytype,
-                comptime set_debugs: anytype,
-            ) EcsError!void {
-                const system_count = comptime systemCount(system);
-                const schedule_key = ScheduleID.from(schedule);
-                const schedule_result = try self.schedule_order.getOrPut(gpa, schedule_key);
-                const created_schedule = !schedule_result.found_existing;
-                if (created_schedule) schedule_result.value_ptr.* = .{};
-                const schedule_ptr = schedule_result.value_ptr;
-                const old_system_count = schedule_ptr.systems.items.len;
-                const old_set_count = schedule_ptr.sets.items.len;
+        const ExecutionGraph = struct {
+            const SelfGraph = @This();
+            schedule: *const Schedule,
+            active: []const bool,
+            done: []bool,
+            pending: []usize,
+            settled: []bool,
+            ready: std.ArrayList(usize) = .empty,
+            slot_to_position: []usize,
+            system_count: usize,
+            set_count: usize,
 
-                errdefer {
-                    self.rollbackAddedSystems(gpa, schedule_ptr, old_system_count, old_set_count);
-                    if (created_schedule) {
-                        schedule_ptr.systems.deinit(gpa);
-                        schedule_ptr.sets.deinit(gpa);
-                        schedule_ptr.set_map.deinit(gpa);
-                        schedule_ptr.* = .{};
-                        _ = self.schedule_order.remove(schedule_key);
-                    }
-                }
-
-                try schedule_ptr.systems.ensureUnusedCapacity(gpa, system_count);
-                try schedule_ptr.sets.ensureUnusedCapacity(gpa, system_count * set_ids.len);
-                try schedule_ptr.set_map.ensureUnusedCapacity(gpa, @intCast(system_count * set_ids.len));
-                try self.systems.ensureUnusedCapacity(gpa, system_count);
-                try self.locals.ensureUnusedCapacity(gpa, system_count);
-                try self.system_ids.ensureUnusedCapacity(gpa, system_count);
-                try self.signature_history.ensureUnusedCapacity(gpa, system_count);
-
-                const info = @typeInfo(@TypeOf(system));
-                switch (info) {
-                    .@"struct" => |struct_info| {
-                        if (!struct_info.is_tuple) @compileError("system must be a function, tuple or Chain");
-                        inline for (system) |func| {
-                            _ = try self.registerOne(gpa, app, schedule_ptr, func, condition_fn, set_ids, set_debugs, &.{});
-                        }
-                    },
-                    .type => {
-                        if (!@hasDecl(system, "_is_chain")) @compileError("system must be a function, tuple or Chain");
-                        var accumulated: std.ArrayList(SystemIndex) = .empty;
-                        defer accumulated.deinit(gpa);
-                        var stage: std.ArrayList(SystemIndex) = .empty;
-                        defer stage.deinit(gpa);
-
-                        inline for (system.inner) |field| {
-                            const field_info = @typeInfo(@TypeOf(field));
-                            if (field_info == .@"struct" and field_info.@"struct".is_tuple) {
-                                const stage_deps = accumulated.items;
-                                stage.clearRetainingCapacity();
-                                inline for (field) |func| {
-                                    const index = try self.registerOne(gpa, app, schedule_ptr, func, condition_fn, set_ids, set_debugs, stage_deps);
-                                    try stage.append(gpa, index);
-                                }
-                                try accumulated.appendSlice(gpa, stage.items);
-                            } else {
-                                const index = try self.registerOne(gpa, app, schedule_ptr, field, condition_fn, set_ids, set_debugs, accumulated.items);
-                                try accumulated.append(gpa, index);
-                            }
-                        }
-                    },
-                    else => {
-                        _ = try self.registerOne(gpa, app, schedule_ptr, system, condition_fn, set_ids, set_debugs, &.{});
-                    },
-                }
-
-                try validateSchedule(schedule_ptr, gpa);
-                self.commitSystemIdentities(schedule_ptr, old_system_count);
-
-                for (schedule_ptr.systems.items[old_system_count..]) |entry| {
-                    if (!self.locals.contains(entry.id)) {
-                        self.locals.putAssumeCapacity(entry.id, .{});
-                    }
-                }
-            }
-
-            pub fn add(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                app: *App(desc),
-                schedule: anytype,
-                comptime system: anytype,
-                comptime condition_fn: ?ConditionFn,
-            ) EcsError!void {
-                return self.addInternal(gpa, app, schedule, system, condition_fn, @as([0]SetID, .{}), @as([0][]const u8, .{}));
-            }
-
-            fn validateSchedule(schedule: *const Schedule, gpa: std.mem.Allocator) EcsError!void {
+            fn init(schedule: *const Schedule, active: []const bool, gpa: std.mem.Allocator) !SelfGraph {
                 const system_count = schedule.systems.items.len;
                 const set_count = schedule.sets.items.len;
-                const node_count = system_count + 2 * set_count;
-                if (node_count == 0) return;
+                const virtual_count = 2 * set_count;
 
-                const pending = try gpa.alloc(usize, node_count);
-                defer gpa.free(pending);
-                @memset(pending, 0);
+                const pending = try gpa.alloc(usize, system_count + virtual_count);
+                errdefer gpa.free(pending);
+                const done = try gpa.alloc(bool, system_count);
+                errdefer gpa.free(done);
+                const settled = try gpa.alloc(bool, virtual_count);
+                errdefer gpa.free(settled);
                 const slot_to_position = try gpa.alloc(usize, system_count);
-                defer gpa.free(slot_to_position);
+                errdefer gpa.free(slot_to_position);
+                @memset(pending, 0);
+                @memset(done, false);
+                @memset(settled, false);
                 for (schedule.systems.items, 0..) |entry, position| {
                     slot_to_position[entry.index] = position;
                 }
 
-                for (schedule.systems.items) |entry| {
-                    var count: usize = entry.sets.items.len;
-                    if (entry.deps) |deps| count += deps.items.len;
-                    pending[entry.index] = count;
-                }
-                for (schedule.sets.items, 0..) |set_entry, set_index| {
-                    const start = system_count + 2 * set_index;
-                    pending[start] = 0;
-                    pending[start + 1] = 1 + set_entry.members.items.len;
-                }
-                for (schedule.sets.items) |set_entry| {
-                    for (set_entry.successors.items) |after| {
-                        pending[system_count + 2 * @as(usize, after)] += 1;
-                    }
-                }
+                var ready: std.ArrayList(usize) = .empty;
+                errdefer ready.deinit(gpa);
+                try ready.ensureTotalCapacity(gpa, virtual_count);
 
-                var queue: std.ArrayList(usize) = .empty;
-                defer queue.deinit(gpa);
-                try queue.ensureTotalCapacity(gpa, node_count);
-                for (pending, 0..) |count, node| {
-                    if (count == 0) queue.appendAssumeCapacity(node);
-                }
+                var graph = SelfGraph{
+                    .schedule = schedule,
+                    .active = active,
+                    .done = done,
+                    .pending = pending,
+                    .settled = settled,
+                    .ready = ready,
+                    .slot_to_position = slot_to_position,
+                    .system_count = system_count,
+                    .set_count = set_count,
+                };
 
-                var processed: usize = 0;
-                var head: usize = 0;
-                while (head < queue.items.len) : (head += 1) {
-                    const node = queue.items[head];
-                    processed += 1;
-                    if (node < system_count) {
-                        const entry = &schedule.systems.items[slot_to_position[node]];
-                        for (entry.dependents.items) |dependent| {
-                            decrementAndQueue(pending, &queue, dependent);
-                        }
-                        for (entry.sets.items) |set_index| {
-                            decrementAndQueue(pending, &queue, system_count + 2 * @as(usize, set_index) + 1);
-                        }
-                    } else {
-                        const virtual_index = node - system_count;
-                        const set_index = virtual_index / 2;
-                        if (virtual_index % 2 == 0) {
-                            for (schedule.sets.items[set_index].members.items) |member| {
-                                decrementAndQueue(pending, &queue, member);
-                            }
-                            decrementAndQueue(pending, &queue, node + 1);
-                        } else {
-                            for (schedule.sets.items[set_index].successors.items) |after| {
-                                decrementAndQueue(pending, &queue, system_count + 2 * @as(usize, after));
-                            }
-                        }
-                    }
-                }
-                if (processed != node_count) return EcsError.SystemDependencyCycle;
-            }
-
-            fn decrementAndQueue(pending: []usize, queue: *std.ArrayList(usize), node: usize) void {
-                assert(pending[node] > 0);
-                pending[node] -= 1;
-                if (pending[node] == 0) queue.appendAssumeCapacity(node);
-            }
-
-            fn applySetOrders(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                schedule: anytype,
-                edges: []const OrderEdge,
-            ) EcsError!void {
-                if (edges.len == 0) return;
-                for (edges) |edge| {
-                    if (SetID.eql(edge.before, edge.after)) return EcsError.SystemDependencyCycle;
-                }
-
-                const schedule_key = ScheduleID.from(schedule);
-                const schedule_result = try self.schedule_order.getOrPut(gpa, schedule_key);
-                const created_schedule = !schedule_result.found_existing;
-                if (created_schedule) schedule_result.value_ptr.* = .{};
-                const schedule_ptr = schedule_result.value_ptr;
-                const old_set_count = schedule_ptr.sets.items.len;
-
-                var added_sources: std.ArrayList(SetIndex) = .empty;
-                defer added_sources.deinit(gpa);
-
-                errdefer {
-                    var i = added_sources.items.len;
-                    while (i > 0) {
-                        i -= 1;
-                        const source = added_sources.items[i];
-                        _ = schedule_ptr.sets.items[source].successors.pop();
-                    }
-                    for (schedule_ptr.sets.items[old_set_count..]) |*set_entry| {
-                        _ = schedule_ptr.set_map.remove(set_entry.id);
-                        set_entry.members.deinit(gpa);
-                        set_entry.successors.deinit(gpa);
-                    }
-                    schedule_ptr.sets.items.len = old_set_count;
-                    if (created_schedule) {
-                        schedule_ptr.systems.deinit(gpa);
-                        schedule_ptr.sets.deinit(gpa);
-                        schedule_ptr.set_map.deinit(gpa);
-                        schedule_ptr.* = .{};
-                        _ = self.schedule_order.remove(schedule_key);
-                    }
-                }
-
-                try added_sources.ensureTotalCapacity(gpa, edges.len);
-                for (edges) |edge| {
-                    const before = try getOrCreateSet(gpa, schedule_ptr, edge.before, edge.before_debug);
-                    const after = try getOrCreateSet(gpa, schedule_ptr, edge.after, edge.after_debug);
-                    if (containsSetIndex(schedule_ptr.sets.items[before].successors.items, after)) continue;
-                    try schedule_ptr.sets.items[before].successors.append(gpa, after);
-                    added_sources.appendAssumeCapacity(before);
-                }
-
-                try validateSchedule(schedule_ptr, gpa);
-            }
-
-            pub fn orderSets(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                schedule: anytype,
-                comptime first: anytype,
-                relation: SetRelation,
-                comptime second: anytype,
-            ) EcsError!void {
-                const first_id = SetID.from(first);
-                const second_id = SetID.from(second);
-                const first_debug = comptime @tagName(first);
-                const second_debug = comptime @tagName(second);
-                const edge = if (relation == .before)
-                    OrderEdge{ .before = first_id, .after = second_id, .before_debug = first_debug, .after_debug = second_debug }
-                else
-                    OrderEdge{ .before = second_id, .after = first_id, .before_debug = second_debug, .after_debug = first_debug };
-                const edges = [_]OrderEdge{edge};
-                try self.applySetOrders(gpa, schedule, &edges);
-            }
-
-            pub fn chainSets(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                schedule: anytype,
-                comptime sets: anytype,
-            ) EcsError!void {
-                const info = @typeInfo(@TypeOf(sets));
-                if (info != .@"struct") @compileError("`chainSets` expects a tuple of enum values");
-                const tuple_info = info.@"struct";
-                if (!tuple_info.is_tuple) @compileError("`chainSets` expects a tuple of enum values");
-                const count = tuple_info.field_names.len;
-                if (count == 0) return;
-                if (count == 1) {
-                    _ = SetID.from(sets[0]);
-                    return;
-                }
-                var edges: [count - 1]OrderEdge = undefined;
-                inline for (0..count - 1) |i| {
-                    const before = sets[i];
-                    const after = sets[i + 1];
-                    edges[i] = .{
-                        .before = SetID.from(before),
-                        .after = SetID.from(after),
-                        .before_debug = @tagName(before),
-                        .after_debug = @tagName(after),
-                    };
-                }
-                try self.applySetOrders(gpa, schedule, &edges);
-            }
-
-            const ExecutionGraph = struct {
-                const SelfGraph = @This();
-                schedule: *const Schedule,
-                active: []const bool,
-                done: []bool,
-                pending: []usize,
-                settled: []bool,
-                ready: std.ArrayList(usize) = .empty,
-                slot_to_position: []usize,
-                system_count: usize,
-                set_count: usize,
-
-                fn init(schedule: *const Schedule, active: []const bool, gpa: std.mem.Allocator) !SelfGraph {
-                    const system_count = schedule.systems.items.len;
-                    const set_count = schedule.sets.items.len;
-                    const virtual_count = 2 * set_count;
-
-                    const pending = try gpa.alloc(usize, system_count + virtual_count);
-                    errdefer gpa.free(pending);
-                    const done = try gpa.alloc(bool, system_count);
-                    errdefer gpa.free(done);
-                    const settled = try gpa.alloc(bool, virtual_count);
-                    errdefer gpa.free(settled);
-                    const slot_to_position = try gpa.alloc(usize, system_count);
-                    errdefer gpa.free(slot_to_position);
-                    @memset(pending, 0);
-                    @memset(done, false);
-                    @memset(settled, false);
-                    for (schedule.systems.items, 0..) |entry, position| {
-                        slot_to_position[entry.index] = position;
-                    }
-
-                    var ready: std.ArrayList(usize) = .empty;
-                    errdefer ready.deinit(gpa);
-                    try ready.ensureTotalCapacity(gpa, virtual_count);
-
-                    var graph = SelfGraph{
-                        .schedule = schedule,
-                        .active = active,
-                        .done = done,
-                        .pending = pending,
-                        .settled = settled,
-                        .ready = ready,
-                        .slot_to_position = slot_to_position,
-                        .system_count = system_count,
-                        .set_count = set_count,
-                    };
-
-                    for (schedule.systems.items) |entry| {
-                        const system_index = entry.index;
-                        if (!active[system_index]) continue;
-                        var count: usize = entry.sets.items.len;
-                        if (entry.deps) |deps| {
-                            for (deps.items) |dep| {
-                                if (active[dep]) count += 1;
-                            }
-                        }
-                        pending[system_index] = count;
-                    }
-
-                    for (schedule.sets.items, 0..) |set_entry, set_index| {
-                        var done_count: usize = 1;
-                        for (set_entry.members.items) |member| {
-                            if (active[member]) done_count += 1;
-                        }
-                        pending[graph.startNode(set_index)] = 0;
-                        pending[graph.doneNode(set_index)] = done_count;
-                    }
-
-                    for (schedule.sets.items) |set_entry| {
-                        for (set_entry.successors.items) |after| {
-                            pending[graph.startNode(after)] += 1;
-                        }
-                    }
-
-                    for (0..set_count) |set_index| {
-                        if (pending[graph.startNode(set_index)] == 0) {
-                            graph.ready.appendAssumeCapacity(2 * set_index);
-                        }
-                    }
-
-                    return graph;
-                }
-
-                fn deinit(self: *SelfGraph, gpa: std.mem.Allocator) void {
-                    gpa.free(self.pending);
-                    gpa.free(self.done);
-                    gpa.free(self.settled);
-                    gpa.free(self.slot_to_position);
-                    self.ready.deinit(gpa);
-                }
-
-                fn entryAt(self: *const SelfGraph, system_index: usize) *ScheduledSystem {
-                    return &self.schedule.systems.items[self.slot_to_position[system_index]];
-                }
-
-                fn startNode(self: *const SelfGraph, set_index: usize) usize {
-                    return self.system_count + 2 * set_index;
-                }
-
-                fn doneNode(self: *const SelfGraph, set_index: usize) usize {
-                    return self.startNode(set_index) + 1;
-                }
-
-                fn decrementSystem(self: *SelfGraph, system_index: usize) void {
-                    assert(self.active[system_index]);
-                    assert(self.pending[system_index] > 0);
-                    self.pending[system_index] -= 1;
-                }
-
-                fn decrementVirtual(self: *SelfGraph, virtual_index: usize) void {
-                    const node = self.system_count + virtual_index;
-                    assert(self.pending[node] > 0);
-                    self.pending[node] -= 1;
-                    if (self.pending[node] == 0 and !self.settled[virtual_index]) {
-                        self.ready.appendAssumeCapacity(virtual_index);
-                    }
-                }
-
-                fn propagateVirtuals(self: *SelfGraph) void {
-                    while (self.ready.items.len > 0) {
-                        const last = self.ready.items.len - 1;
-                        const virtual_index = self.ready.items[last];
-                        self.ready.items.len = last;
-                        if (self.settled[virtual_index]) continue;
-                        self.settled[virtual_index] = true;
-                        const set_index = virtual_index / 2;
-                        if (virtual_index % 2 == 0) {
-                            const set_entry = &self.schedule.sets.items[set_index];
-                            for (set_entry.members.items) |member| {
-                                if (self.active[member]) self.decrementSystem(member);
-                            }
-                            self.decrementVirtual(virtual_index + 1);
-                        } else {
-                            const set_entry = &self.schedule.sets.items[set_index];
-                            for (set_entry.successors.items) |after| {
-                                self.decrementVirtual(2 * @as(usize, after));
-                            }
-                        }
-                    }
-                }
-
-                fn completeSystem(self: *SelfGraph, system_index: usize) void {
-                    const entry = self.entryAt(system_index);
-                    for (entry.dependents.items) |dependent| {
-                        if (self.active[dependent]) self.decrementSystem(dependent);
-                    }
-                    for (entry.sets.items) |set_index| {
-                        self.decrementVirtual(2 * @as(usize, set_index) + 1);
-                    }
-                }
-            };
-
-            fn evaluateConditions(
-                self: *Self,
-                schedule: *const Schedule,
-                world: *World,
-                gpa: std.mem.Allocator,
-            ) EcsError![]bool {
-                const active = try gpa.alloc(bool, schedule.systems.items.len);
-                errdefer gpa.free(active);
                 for (schedule.systems.items) |entry| {
                     const system_index = entry.index;
-                    const sys = self.systems.getPtr(entry.id) orelse {
-                        active[system_index] = false;
-                        continue;
-                    };
-                    const locals = self.locals.getPtr(entry.id) orelse {
-                        active[system_index] = false;
-                        continue;
-                    };
-                    if (sys.condition) |con| {
-                        active[system_index] = con(world, locals) catch return EcsError.SystemConditionFailure;
-                    } else {
-                        active[system_index] = true;
-                    }
-                }
-                return active;
-            }
-
-            fn isKnownSystemID(self: *const Self, id: SystemID) bool {
-                if (self.systems.contains(id)) return true;
-                var known_iter = self.system_ids.valueIterator();
-                while (known_iter.next()) |known| {
-                    if (known.* == id) return true;
-                }
-                return false;
-            }
-
-            fn deriveSystemID(self: *const Self, signature_hash: u32, address: usize) SystemID {
-                const address64: u64 = @intCast(address);
-                const folded: u32 = @truncate(address64 ^ (address64 >> 32));
-                var probe: u32 = 0;
-                while (true) : (probe += 1) {
-                    const candidate: SystemID = signature_hash +% folded +% probe *% 0x9e3779b1;
-                    if (candidate != signature_hash and !self.isKnownSystemID(candidate)) return candidate;
-                }
-            }
-
-            fn commitSystemIdentities(self: *Self, schedule: *Schedule, old_system_count: usize) void {
-                for (schedule.systems.items[old_system_count..]) |entry| {
-                    const sys = self.systems.getPtr(entry.id) orelse continue;
-                    const address = @intFromPtr(sys.ptr);
-                    if (self.system_ids.getPtr(address)) |known_id| {
-                        known_id.* = entry.id;
-                    } else {
-                        self.system_ids.putAssumeCapacity(address, entry.id);
-                    }
-
-                    if (self.signature_history.getPtr(sys.signature_hash)) |history| {
-                        if (entry.id == history.first_id) {
-                            history.first_address = address;
-                        } else if (address != history.first_address) {
-                            history.multiple = true;
+                    if (!active[system_index]) continue;
+                    var count: usize = entry.sets.items.len;
+                    if (entry.deps) |deps| {
+                        for (deps.items) |dep| {
+                            if (active[dep]) count += 1;
                         }
+                    }
+                    pending[system_index] = count;
+                }
+
+                for (schedule.sets.items, 0..) |set_entry, set_index| {
+                    var done_count: usize = 1;
+                    for (set_entry.members.items) |member| {
+                        if (active[member]) done_count += 1;
+                    }
+                    pending[graph.startNode(set_index)] = 0;
+                    pending[graph.doneNode(set_index)] = done_count;
+                }
+
+                for (schedule.sets.items) |set_entry| {
+                    for (set_entry.successors.items) |after| {
+                        pending[graph.startNode(after)] += 1;
+                    }
+                }
+
+                for (0..set_count) |set_index| {
+                    if (pending[graph.startNode(set_index)] == 0) {
+                        graph.ready.appendAssumeCapacity(2 * set_index);
+                    }
+                }
+
+                return graph;
+            }
+
+            fn deinit(self: *SelfGraph, gpa: std.mem.Allocator) void {
+                gpa.free(self.pending);
+                gpa.free(self.done);
+                gpa.free(self.settled);
+                gpa.free(self.slot_to_position);
+                self.ready.deinit(gpa);
+            }
+
+            fn entryAt(self: *const SelfGraph, system_index: usize) *ScheduledSystem {
+                return &self.schedule.systems.items[self.slot_to_position[system_index]];
+            }
+
+            fn startNode(self: *const SelfGraph, set_index: usize) usize {
+                return self.system_count + 2 * set_index;
+            }
+
+            fn doneNode(self: *const SelfGraph, set_index: usize) usize {
+                return self.startNode(set_index) + 1;
+            }
+
+            fn decrementSystem(self: *SelfGraph, system_index: usize) void {
+                assert(self.active[system_index]);
+                assert(self.pending[system_index] > 0);
+                self.pending[system_index] -= 1;
+            }
+
+            fn decrementVirtual(self: *SelfGraph, virtual_index: usize) void {
+                const node = self.system_count + virtual_index;
+                assert(self.pending[node] > 0);
+                self.pending[node] -= 1;
+                if (self.pending[node] == 0 and !self.settled[virtual_index]) {
+                    self.ready.appendAssumeCapacity(virtual_index);
+                }
+            }
+
+            fn propagateVirtuals(self: *SelfGraph) void {
+                while (self.ready.items.len > 0) {
+                    const last = self.ready.items.len - 1;
+                    const virtual_index = self.ready.items[last];
+                    self.ready.items.len = last;
+                    if (self.settled[virtual_index]) continue;
+                    self.settled[virtual_index] = true;
+                    const set_index = virtual_index / 2;
+                    if (virtual_index % 2 == 0) {
+                        const set_entry = &self.schedule.sets.items[set_index];
+                        for (set_entry.members.items) |member| {
+                            if (self.active[member]) self.decrementSystem(member);
+                        }
+                        self.decrementVirtual(virtual_index + 1);
                     } else {
-                        self.signature_history.putAssumeCapacity(sys.signature_hash, .{
-                            .first_address = address,
-                            .first_id = entry.id,
-                        });
+                        const set_entry = &self.schedule.sets.items[set_index];
+                        for (set_entry.successors.items) |after| {
+                            self.decrementVirtual(2 * @as(usize, after));
+                        }
                     }
                 }
             }
 
-            fn putSystem(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                app: *App(desc),
-                comptime system: anytype,
-                comptime condition_fn: ?ConditionFn,
-            ) EcsError!SystemID {
-                const func = system;
-                const fn_name = comptime extractFnName(func);
-                const signature_hash = comptime hashStr(@typeName(@TypeOf(system)));
+            fn completeSystem(self: *SelfGraph, system_index: usize) void {
+                const entry = self.entryAt(system_index);
+                for (entry.dependents.items) |dependent| {
+                    if (self.active[dependent]) self.decrementSystem(dependent);
+                }
+                for (entry.sets.items) |set_index| {
+                    self.decrementVirtual(2 * @as(usize, set_index) + 1);
+                }
+            }
+        };
 
-                if (@typeInfo(@TypeOf(func)) != .pointer) @compileError(cprint("system needs to be pointer in `{s}`", .{fn_name}));
-                if (@typeInfo(@typeInfo(@TypeOf(func)).pointer.child) != .@"fn") @compileError(cprint("system needs to be pointer `{s}`", .{fn_name}));
+        fn evaluateConditions(
+            self: *Self,
+            schedule: *const Schedule,
+            world: *World,
+            gpa: std.mem.Allocator,
+        ) EcsError![]bool {
+            const active = try gpa.alloc(bool, schedule.systems.items.len);
+            errdefer gpa.free(active);
+            for (schedule.systems.items) |entry| {
+                const system_index = entry.index;
+                const sys = self.systems.getPtr(entry.id) orelse {
+                    active[system_index] = false;
+                    continue;
+                };
+                const locals = self.locals.getPtr(entry.id) orelse {
+                    active[system_index] = false;
+                    continue;
+                };
+                if (sys.condition) |con| {
+                    active[system_index] = con(world, locals) catch return EcsError.SystemConditionFailure;
+                } else {
+                    active[system_index] = true;
+                }
+            }
+            return active;
+        }
 
-                const func_ptr: *anyopaque = @constCast(func);
-                var system_iter = self.systems.valueIterator();
-                while (system_iter.next()) |existing| {
-                    if (existing.ptr == func_ptr) {
-                        std.log.err("duplicate system `{s}`", .{fn_name});
-                        return EcsError.DuplicateSystemRegistration;
-                    }
+        fn isKnownSystemID(self: *const Self, id: SystemID) bool {
+            if (self.systems.contains(id)) return true;
+            var known_iter = self.system_ids.valueIterator();
+            while (known_iter.next()) |known| {
+                if (known.* == id) return true;
+            }
+            return false;
+        }
+
+        fn deriveSystemID(self: *const Self, signature_hash: u32, address: usize) SystemID {
+            const address64: u64 = @intCast(address);
+            const folded: u32 = @truncate(address64 ^ (address64 >> 32));
+            var probe: u32 = 0;
+            while (true) : (probe += 1) {
+                const candidate: SystemID = signature_hash +% folded +% probe *% 0x9e3779b1;
+                if (candidate != signature_hash and !self.isKnownSystemID(candidate)) return candidate;
+            }
+        }
+
+        fn commitSystemIdentities(self: *Self, schedule: *Schedule, old_system_count: usize) void {
+            for (schedule.systems.items[old_system_count..]) |entry| {
+                const sys = self.systems.getPtr(entry.id) orelse continue;
+                const address = @intFromPtr(sys.ptr);
+                if (self.system_ids.getPtr(address)) |known_id| {
+                    known_id.* = entry.id;
+                } else {
+                    self.system_ids.putAssumeCapacity(address, entry.id);
                 }
 
-                // A function keeps its identity across clear/reload. Unique signatures keep their stable signature
-                // hash; additional same-signature functions use a pointer-derived ID and probe past known IDs.
-                const address = @intFromPtr(func_ptr);
-                var hash: SystemID = undefined;
-                if (self.system_ids.get(address)) |known_id| {
-                    hash = known_id;
-                } else if (self.signature_history.get(signature_hash)) |history| {
-                    if (address == history.first_address) {
-                        hash = history.first_id;
-                    } else if (!history.multiple and !self.systems.contains(history.first_id)) {
-                        hash = history.first_id; // reloaded unique function at a new address
-                    } else {
-                        hash = self.deriveSystemID(signature_hash, address);
+                if (self.signature_history.getPtr(sys.signature_hash)) |history| {
+                    if (entry.id == history.first_id) {
+                        history.first_address = address;
+                    } else if (address != history.first_address) {
+                        history.multiple = true;
                     }
                 } else {
-                    hash = if (!self.isKnownSystemID(signature_hash))
-                        signature_hash
-                    else
-                        self.deriveSystemID(signature_hash, address);
+                    self.signature_history.putAssumeCapacity(sys.signature_hash, .{
+                        .first_address = address,
+                        .first_id = entry.id,
+                    });
                 }
+            }
+        }
 
-                const fnType = @typeInfo(@TypeOf(func)).pointer.child;
-                const info = @typeInfo(fnType);
+        fn putSystem(
+            self: *Self,
+            gpa: std.mem.Allocator,
+            app: *App,
+            comptime system: anytype,
+            comptime condition_fn: ?ConditionFn,
+        ) EcsError!SystemID {
+            const func = system;
+            const fn_name = comptime extractFnName(func);
+            const signature_hash = comptime hashStr(@typeName(@TypeOf(system)));
 
-                var access: Access(desc.FlagInt) = .{};
-                inline for (info.@"fn".param_types) |maybe_pt| {
-                    const PT = maybe_pt orelse @compileError("generic function not allowed here");
-                    if (@typeInfo(PT) != .@"struct") @compileError(cprint("System param must be struct with method `fromWorld(w:*World)Self` in `{s}::{s}`\n", .{ fn_name, @typeName(PT) }));
+            if (@typeInfo(@TypeOf(func)) != .pointer) @compileError(cprint("system needs to be pointer in `{s}`", .{fn_name}));
+            if (@typeInfo(@typeInfo(@TypeOf(func)).pointer.child) != .@"fn") @compileError(cprint("system needs to be pointer `{s}`", .{fn_name}));
 
-                    if (@hasDecl(PT, "addAccess")) {
-                        PT.addAccess(app, &access);
-                    } else {
-                        switch (@typeInfo(PT)) {
-                            .@"struct" => |str| {
-                                inline for (str.field_types) |f_type| {
-                                    if (@typeInfo(f_type) != .@"struct") continue;
-                                    if (@hasDecl(f_type, "addAccess")) {
-                                        f_type.addAccess(app, &access);
-                                    }
+            const func_ptr: *anyopaque = @constCast(func);
+            var system_iter = self.systems.valueIterator();
+            while (system_iter.next()) |existing| {
+                if (existing.ptr == func_ptr) {
+                    std.log.err("duplicate system `{s}`", .{fn_name});
+                    return EcsError.DuplicateSystemRegistration;
+                }
+            }
+
+            // A function keeps its identity across clear/reload. Unique signatures keep their stable signature
+            // hash; additional same-signature functions use a pointer-derived ID and probe past known IDs.
+            const address = @intFromPtr(func_ptr);
+            var hash: SystemID = undefined;
+            if (self.system_ids.get(address)) |known_id| {
+                hash = known_id;
+            } else if (self.signature_history.get(signature_hash)) |history| {
+                if (address == history.first_address) {
+                    hash = history.first_id;
+                } else if (!history.multiple and !self.systems.contains(history.first_id)) {
+                    hash = history.first_id; // reloaded unique function at a new address
+                } else {
+                    hash = self.deriveSystemID(signature_hash, address);
+                }
+            } else {
+                hash = if (!self.isKnownSystemID(signature_hash))
+                    signature_hash
+                else
+                    self.deriveSystemID(signature_hash, address);
+            }
+
+            const fnType = @typeInfo(@TypeOf(func)).pointer.child;
+            const info = @typeInfo(fnType);
+
+            var access: Access(DefaultFlagInt) = .{};
+            inline for (info.@"fn".param_types) |maybe_pt| {
+                const PT = maybe_pt orelse @compileError("generic function not allowed here");
+                if (@typeInfo(PT) != .@"struct") @compileError(cprint("System param must be struct with method `fromWorld(w:*World)Self` in `{s}::{s}`\n", .{ fn_name, @typeName(PT) }));
+
+                if (@hasDecl(PT, "addAccess")) {
+                    PT.addAccess(app, &access);
+                } else {
+                    switch (@typeInfo(PT)) {
+                        .@"struct" => |str| {
+                            inline for (str.field_types) |f_type| {
+                                if (@typeInfo(f_type) != .@"struct") continue;
+                                if (@hasDecl(f_type, "addAccess")) {
+                                    f_type.addAccess(app, &access);
                                 }
-                            },
-                            else => {},
-                        }
+                            }
+                        },
+                        else => {},
                     }
                 }
+            }
 
-                const debug = try gpa.dupe(u8, fn_name);
-                errdefer gpa.free(debug);
-                const op_system = OpaqueSystem{
-                    .ptr = func_ptr,
-                    .access = access,
-                    .condition = condition_fn,
-                    .signature_hash = signature_hash,
-                    .debug = debug,
-                    .last_run_tick = app.world_tick -% 0x7fffffff,
-                    .run = (struct {
-                        fn run(ptr: *anyopaque, world: *World, locals: *LocalRegistry(desc.FlagInt), last_run_tick: u32) EcsError!void {
-                            @setEvalBranchQuota(6400);
-                            const sys_func: *fnType = @ptrCast(@alignCast(ptr));
-                            var sys_args: genArgType(info.@"fn".param_types) = undefined;
-                            inline for (info.@"fn".param_types, 0..) |param_type, i| {
-                                const PT: type = switch (@typeInfo(param_type orelse @compileError("generic parameter not allowed"))) {
-                                    .@"struct" => param_type.?,
-                                    else => @compileError("not a valid system param type, needs to be a struct"),
-                                };
+            const debug = try gpa.dupe(u8, fn_name);
+            errdefer gpa.free(debug);
+            const op_system = OpaqueSystem{
+                .ptr = func_ptr,
+                .access = access,
+                .condition = condition_fn,
+                .signature_hash = signature_hash,
+                .debug = debug,
+                .last_run_tick = app.world_tick -% 0x7fffffff,
+                .run = (struct {
+                    fn run(ptr: *anyopaque, world: *World, locals: *LocalRegistry(DefaultFlagInt), last_run_tick: u32) EcsError!void {
+                        @setEvalBranchQuota(6400);
+                        const sys_func: *fnType = @ptrCast(@alignCast(ptr));
+                        var sys_args: genArgType(info.@"fn".param_types) = undefined;
+                        inline for (info.@"fn".param_types, 0..) |param_type, i| {
+                            const PT: type = switch (@typeInfo(param_type orelse @compileError("generic parameter not allowed"))) {
+                                .@"struct" => param_type.?,
+                                else => @compileError("not a valid system param type, needs to be a struct"),
+                            };
 
-                                if (@hasDecl(PT, "fromLocal")) {
-                                    var ret = try PT.fromLocal(world, locals);
-                                    if (@hasDecl(PT, "setLastRunTick")) {
-                                        ret.setLastRunTick(last_run_tick);
-                                    } else if (@hasDecl(PT, "setWorldTick")) ret.setWorldTick(last_run_tick);
-                                    @field(sys_args, cprint("{d}", .{i})) = ret;
-                                    continue;
-                                }
-
-                                if (@hasDecl(PT, "fromWorld")) {
-                                    var ret = try PT.fromWorld(world);
-                                    if (@hasDecl(PT, "setLastRunTick")) {
-                                        ret.setLastRunTick(last_run_tick);
-                                    } else if (@hasDecl(PT, "setWorldTick")) ret.setWorldTick(last_run_tick);
-                                    @field(sys_args, cprint("{d}", .{i})) = ret;
-                                    continue;
-                                }
-
-                                if (@hasDecl(PT, "is_local_marker")) {
-                                    const res = try locals.getOrDefault(world.memtator.world(), PT.innerType);
-                                    @field(sys_args, cprint("{d}", .{i})) = PT{ .inner = res };
-                                    continue;
-                                }
-
-                                switch (@typeInfo(PT)) {
-                                    .@"struct" => |str| {
-                                        var compound: PT = undefined;
-                                        inline for (str.field_names, str.field_types) |f_name, f_type| {
-                                            if (@hasDecl(f_type, "fromLocal")) {
-                                                var ret = try f_type.fromLocal(world, locals);
-                                                if (@hasDecl(f_type, "setLastRunTick")) {
-                                                    ret.setLastRunTick(last_run_tick);
-                                                } else if (@hasDecl(f_type, "setWorldTick")) ret.setWorldTick(last_run_tick);
-                                                @field(compound, f_name) = ret;
-                                                continue;
-                                            }
-
-                                            if (@hasDecl(f_type, "fromWorld")) {
-                                                var ret = try f_type.fromWorld(world);
-                                                if (@hasDecl(f_type, "setLastRunTick")) {
-                                                    ret.setLastRunTick(last_run_tick);
-                                                } else if (@hasDecl(f_type, "setWorldTick")) ret.setWorldTick(last_run_tick);
-                                                @field(compound, f_name) = ret;
-                                                continue;
-                                            }
-
-                                            if (@hasDecl(f_type, "is_local_marker")) {
-                                                const res = try locals.getOrDefault(world.memtator.world(), f_type.innerType);
-                                                @field(compound, f_name) = f_type{ .inner = res };
-                                                continue;
-                                            }
-
-                                            @compileError(cprint("compound system param does not implement fromWorld! (fn(world:*App)Self)  `{s}::{s}`\n", .{ fn_name, @typeName(PT) }));
-                                        }
-
-                                        @field(sys_args, cprint("{d}", .{i})) = compound;
-                                        continue;
-                                    },
-                                    else => {},
-                                }
-
-                                @compileError(cprint("system param does not implement fromWorld! (fn(world:*App)Self)  `{s}::{s}`\n", .{ fn_name, @typeName(PT) }));
+                            if (@hasDecl(PT, "fromLocal")) {
+                                var ret = try PT.fromLocal(world, locals);
+                                if (@hasDecl(PT, "setLastRunTick")) {
+                                    ret.setLastRunTick(last_run_tick);
+                                } else if (@hasDecl(PT, "setWorldTick")) ret.setWorldTick(last_run_tick);
+                                @field(sys_args, cprint("{d}", .{i})) = ret;
+                                continue;
                             }
 
-                            try @call(.auto, sys_func, sys_args);
+                            if (@hasDecl(PT, "fromWorld")) {
+                                var ret = try PT.fromWorld(world);
+                                if (@hasDecl(PT, "setLastRunTick")) {
+                                    ret.setLastRunTick(last_run_tick);
+                                } else if (@hasDecl(PT, "setWorldTick")) ret.setWorldTick(last_run_tick);
+                                @field(sys_args, cprint("{d}", .{i})) = ret;
+                                continue;
+                            }
+
+                            if (@hasDecl(PT, "is_local_marker")) {
+                                const res = try locals.getOrDefault(world.memtator.world(), PT.innerType);
+                                @field(sys_args, cprint("{d}", .{i})) = PT{ .inner = res };
+                                continue;
+                            }
+
+                            switch (@typeInfo(PT)) {
+                                .@"struct" => |str| {
+                                    var compound: PT = undefined;
+                                    inline for (str.field_names, str.field_types) |f_name, f_type| {
+                                        if (@hasDecl(f_type, "fromLocal")) {
+                                            var ret = try f_type.fromLocal(world, locals);
+                                            if (@hasDecl(f_type, "setLastRunTick")) {
+                                                ret.setLastRunTick(last_run_tick);
+                                            } else if (@hasDecl(f_type, "setWorldTick")) ret.setWorldTick(last_run_tick);
+                                            @field(compound, f_name) = ret;
+                                            continue;
+                                        }
+
+                                        if (@hasDecl(f_type, "fromWorld")) {
+                                            var ret = try f_type.fromWorld(world);
+                                            if (@hasDecl(f_type, "setLastRunTick")) {
+                                                ret.setLastRunTick(last_run_tick);
+                                            } else if (@hasDecl(f_type, "setWorldTick")) ret.setWorldTick(last_run_tick);
+                                            @field(compound, f_name) = ret;
+                                            continue;
+                                        }
+
+                                        if (@hasDecl(f_type, "is_local_marker")) {
+                                            const res = try locals.getOrDefault(world.memtator.world(), f_type.innerType);
+                                            @field(compound, f_name) = f_type{ .inner = res };
+                                            continue;
+                                        }
+
+                                        @compileError(cprint("compound system param does not implement fromWorld! (fn(world:*App)Self)  `{s}::{s}`\n", .{ fn_name, @typeName(PT) }));
+                                    }
+
+                                    @field(sys_args, cprint("{d}", .{i})) = compound;
+                                    continue;
+                                },
+                                else => {},
+                            }
+
+                            @compileError(cprint("system param does not implement fromWorld! (fn(world:*App)Self)  `{s}::{s}`\n", .{ fn_name, @typeName(PT) }));
                         }
-                    }).run,
-                };
-                try self.systems.put(gpa, hash, op_system);
 
-                return hash;
+                        try @call(.auto, sys_func, sys_args);
+                    }
+                }).run,
+            };
+            try self.systems.put(gpa, hash, op_system);
+
+            return hash;
+        }
+
+        fn genArgType(comptime maybe_types: []const ?type) type {
+            var types: [maybe_types.len]type = undefined;
+            for (&types, maybe_types) |*d, s| d.* = s orelse @compileError("generic parameter not allowed");
+            return @Tuple(&types);
+        }
+
+        pub fn run(self: *Self, schedule: anytype, world: *World) !void {
+            if (@typeInfo(@TypeOf(schedule)) != .@"enum") @compileError("schedule needs to be of type enum");
+            const set = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return;
+            const gpa = world.memtator.frame();
+            const active = try self.evaluateConditions(set, world, gpa);
+            defer gpa.free(active);
+            var graph = try ExecutionGraph.init(set, active, gpa);
+            defer graph.deinit(gpa);
+
+            const start = std.Io.Clock.Timestamp.now(world.io, .awake);
+            graph.propagateVirtuals();
+
+            var remaining: usize = 0;
+            for (active) |is_active| {
+                if (is_active) remaining += 1;
             }
 
-            fn genArgType(comptime maybe_types: []const ?type) type {
-                var types: [maybe_types.len]type = undefined;
-                for (&types, maybe_types) |*d, s| d.* = s orelse @compileError("generic parameter not allowed");
-                return @Tuple(&types);
-            }
+            while (remaining > 0) {
+                var progress = false;
+                for (set.systems.items) |entry| {
+                    const system_index = entry.index;
+                    if (!active[system_index] or graph.done[system_index] or graph.pending[system_index] != 0) continue;
+                    const sys = self.systems.getPtr(entry.id).?;
+                    const locals = self.locals.getPtr(entry.id).?;
 
-            pub fn run(self: *Self, schedule: anytype, world: *World) !void {
-                if (@typeInfo(@TypeOf(schedule)) != .@"enum") @compileError("schedule needs to be of type enum");
-                const set = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return;
-                const gpa = world.memtator.frame();
-                const active = try self.evaluateConditions(set, world, gpa);
-                defer gpa.free(active);
-                var graph = try ExecutionGraph.init(set, active, gpa);
-                defer graph.deinit(gpa);
-
-                const start = std.Io.Clock.Timestamp.now(world.io, .awake);
-                graph.propagateVirtuals();
-
-                var remaining: usize = 0;
-                for (active) |is_active| {
-                    if (is_active) remaining += 1;
-                }
-
-                while (remaining > 0) {
-                    var progress = false;
-                    for (set.systems.items) |entry| {
-                        const system_index = entry.index;
-                        if (!active[system_index] or graph.done[system_index] or graph.pending[system_index] != 0) continue;
-                        const sys = self.systems.getPtr(entry.id).?;
-                        const locals = self.locals.getPtr(entry.id).?;
-
-                        executeSystem(sys, locals, world, 0);
-                        world.world_tick +%= 1;
-                        graph.done[system_index] = true;
-                        remaining -= 1;
-                        progress = true;
-                        graph.completeSystem(system_index);
-                        graph.propagateVirtuals();
-                    }
-                    if (!progress) return EcsError.SystemFailure;
-                }
-
-                const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
-                set.run_time_ns = @divTrunc(set.run_time_ns + total, 2);
-                set.batch_count = 0;
-            }
-
-            pub fn runPar(self: *Self, schedule: anytype, world: *World) !void {
-                if (@typeInfo(@TypeOf(schedule)) != .@"enum") @compileError("schedule needs to be of type enum");
-                const set = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return;
-                const start = std.Io.Clock.Timestamp.now(world.io, .awake);
-                const gpa = world.memtator.frame();
-                const active = try self.evaluateConditions(set, world, gpa);
-                defer gpa.free(active);
-                var graph = try ExecutionGraph.init(set, active, gpa);
-                defer graph.deinit(gpa);
-                graph.propagateVirtuals();
-
-                var remaining: usize = 0;
-                for (active) |is_active| {
-                    if (is_active) remaining += 1;
-                }
-
-                var batches = try std.ArrayList(std.ArrayList(usize)).initCapacity(gpa, 32);
-                defer {
-                    for (batches.items) |*batch| batch.deinit(gpa);
-                    batches.deinit(gpa);
-                }
-
-                while (remaining > 0) {
-                    var batch: std.ArrayList(usize) = .empty;
-                    var access = Access(desc.FlagInt){};
-
-                    for (set.systems.items) |entry| {
-                        const system_index = entry.index;
-                        if (!active[system_index] or graph.done[system_index] or graph.pending[system_index] != 0) continue;
-                        const sys = self.systems.getPtr(entry.id).?;
-                        if (!access.isCompatible(&sys.access)) continue;
-
-                        try batch.append(gpa, system_index);
-                        access.merge(&sys.access);
-                        graph.done[system_index] = true;
-                        remaining -= 1;
-                    }
-
-                    if (batch.items.len == 0) return EcsError.SystemFailure;
-
-                    for (batch.items) |system_index| graph.completeSystem(system_index);
-                    graph.propagateVirtuals();
-                    batches.append(gpa, batch) catch |err| {
-                        batch.deinit(gpa);
-                        return err;
-                    };
-                }
-
-                for (batches.items, 0..) |batch, i| {
-                    var group: std.Io.Group = .init;
-                    for (batch.items) |system_index| {
-                        const entry = graph.entryAt(system_index).*;
-                        const sys = self.systems.getPtr(entry.id).?;
-                        const locals = self.locals.getPtr(entry.id).?;
-                        std.Io.Group.async(&group, world.io, executeSystem, .{ sys, locals, world, i });
-                    }
-                    try group.await(world.io);
+                    executeSystem(sys, locals, world, 0);
                     world.world_tick +%= 1;
+                    graph.done[system_index] = true;
+                    remaining -= 1;
+                    progress = true;
+                    graph.completeSystem(system_index);
+                    graph.propagateVirtuals();
                 }
-
-                const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
-                set.run_time_ns = @divTrunc(set.run_time_ns + total, 2);
-                set.batch_count = batches.items.len;
+                if (!progress) return EcsError.SystemFailure;
             }
 
-            fn executeSystem(sys: *OpaqueSystem, locals: *LocalRegistry(desc.FlagInt), world: *World, batch_id: usize) void {
-                const start = std.Io.Clock.Timestamp.now(world.io, .awake);
+            const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
+            set.run_time_ns = @divTrunc(set.run_time_ns + total, 2);
+            set.batch_count = 0;
+        }
 
-                if (sys.run(sys.ptr, world, locals, sys.last_run_tick)) |_| {
-                    sys.last_run_tick = world.world_tick;
-                } else |err| {
-                    std.log.scoped(.knoedel).warn("system failed with: `{any}` @`{s}`", .{ err, sys.debug });
-                }
+        pub fn runPar(self: *Self, schedule: anytype, world: *World) !void {
+            if (@typeInfo(@TypeOf(schedule)) != .@"enum") @compileError("schedule needs to be of type enum");
+            const set = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return;
+            const start = std.Io.Clock.Timestamp.now(world.io, .awake);
+            const gpa = world.memtator.frame();
+            const active = try self.evaluateConditions(set, world, gpa);
+            defer gpa.free(active);
+            var graph = try ExecutionGraph.init(set, active, gpa);
+            defer graph.deinit(gpa);
+            graph.propagateVirtuals();
 
-                const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
-                sys.run_time_ns = total; // @divTrunc(sys.run_time_ns + total, 2);
-                sys.batch_id = batch_id;
+            var remaining: usize = 0;
+            for (active) |is_active| {
+                if (is_active) remaining += 1;
             }
-        };
 
-        pub fn And(
-            comptime asys: SystemRegistry.ConditionFn,
-            comptime bsys: SystemRegistry.ConditionFn,
-        ) SystemRegistry.ConditionFn {
-            return (struct {
-                fn and_con(world: *World, locals: *ResourceRegistry(desc.FlagInt)) EcsError!bool {
-                    const a = try asys(world, locals);
-                    const b = try bsys(world, locals);
-                    return a and b;
-                }
-            }).and_con;
-        }
+            var batches = try std.ArrayList(std.ArrayList(usize)).initCapacity(gpa, 32);
+            defer {
+                for (batches.items) |*batch| batch.deinit(gpa);
+                batches.deinit(gpa);
+            }
 
-        pub fn Or(
-            comptime asys: SystemRegistry.ConditionFn,
-            comptime bsys: SystemRegistry.ConditionFn,
-        ) SystemRegistry.ConditionFn {
-            return (struct {
-                fn or_cond(world: *World, locals: *ResourceRegistry(desc.FlagInt)) EcsError!bool {
-                    const a = try asys(world, locals);
-                    const b = try bsys(world, locals);
-                    return a or b;
-                }
-            }).or_cond;
-        }
+            while (remaining > 0) {
+                var batch: std.ArrayList(usize) = .empty;
+                var access = Access(DefaultFlagInt){};
 
-        pub fn Res(comptime R: type) type {
-            return struct {
-                const Self = @This();
-                const _read = [1]u32{hashType(R)};
-                inner: *const R = undefined,
+                for (set.systems.items) |entry| {
+                    const system_index = entry.index;
+                    if (!active[system_index] or graph.done[system_index] or graph.pending[system_index] != 0) continue;
+                    const sys = self.systems.getPtr(entry.id).?;
+                    if (!access.isCompatible(&sys.access)) continue;
 
-                pub fn fromWorld(world: *const World) EcsError!Self {
-                    var self = Self{};
-                    self.inner = try world.resource(R);
-                    return self;
+                    try batch.append(gpa, system_index);
+                    access.merge(&sys.access);
+                    graph.done[system_index] = true;
+                    remaining -= 1;
                 }
 
-                pub inline fn get(self: *Self) *const R {
-                    return self.inner;
-                }
+                if (batch.items.len == 0) return EcsError.SystemFailure;
 
-                pub fn addAccess(world: *World, access: *Access(desc.FlagInt)) void {
-                    const flag = world.resources.resource_flags.getFlag(R);
-                    access.res_read_write.insert(flag);
-                }
-            };
-        }
-
-        pub fn ResMut(comptime R: type) type {
-            return struct {
-                const Self = @This();
-                const _read = [1]u32{hashType(R)};
-                const _write = _read;
-                inner: *R = undefined,
-                pub fn fromWorld(world: *World) EcsError!Self {
-                    var self = Self{};
-                    self.inner = try world.resource(R);
-                    return self;
-                }
-
-                pub inline fn get(self: *Self) *R {
-                    return self.inner;
-                }
-
-                pub fn addAccess(world: *World, access: *Access(desc.FlagInt)) void {
-                    const flag = world.resources.resource_flags.getFlag(R);
-                    access.res_write.insert(flag);
-                    access.res_read_write.insert(flag);
-                }
-            };
-        }
-
-        // --------------------------------------
-        // Allocation
-        // --------------------------------------
-        pub const Alloc = struct {
-            /// frame arena
-            frame: std.mem.Allocator,
-            gpa: std.mem.Allocator,
-            io: std.Io,
-
-            pub fn fromWorld(world: *World) EcsError!Alloc {
-                return .{
-                    .frame = world.memtator.frame(),
-                    .gpa = world.memtator.parent,
-                    .io = world.io,
+                for (batch.items) |system_index| graph.completeSystem(system_index);
+                graph.propagateVirtuals();
+                batches.append(gpa, batch) catch |err| {
+                    batch.deinit(gpa);
+                    return err;
                 };
             }
-        };
 
-        // --------------------------------------
-        // commands
-        // --------------------------------------
-        pub const Commands = struct {
-            const Self = @This();
-            reg: *CommandRegistry,
-
-            /// # Frame Allocator
-            /// Arena bound to the lifetime of a single update frame. Leak everything!
-            frame_gpa: std.mem.Allocator,
-
-            /// # World Allocator
-            /// Arena bound to the liftime of the app.
-            world_gpa: std.mem.Allocator,
-
-            /// # Raw World
-            /// Unsafe world access.
-            world: *World,
-
-            /// checks if the entity is still valid
-            pub fn entityValid(self: *const Self, ent: Entity) bool {
-                return self.world.isValid(ent);
-            }
-
-            /// spawn something new
-            pub fn spawn(self: *const Self, bundle: anytype) EcsError!Entity {
-                const entity = self.world.nextEntityId();
-                const cmd = try insertCommand(self.frame_gpa, entity, bundle);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
-                return entity;
-            }
-
-            /// spawns an empty entity
-            pub fn spawnEmpty(self: *const Self) Entity {
-                return self.world.nextEntityId();
-            }
-
-            /// spawn with a specific pre-claimed entity id
-            pub fn spawnWithEntity(self: *const Self, entity: Entity, bundle: anytype) EcsError!void {
-                const cmd = try insertCommand(self.frame_gpa, entity, bundle);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
-            }
-
-            /// despawns an entity
-            pub fn despawn(self: *const Self, entity: Entity) EcsError!void {
-                const cmd = try despawnCommand(self.frame_gpa, entity);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
-            }
-
-            pub fn addRelation(self: *const Self, comptime R: type, source: Entity, target: Entity) EcsError!void {
-                const Args = struct { source: Entity, target: Entity };
-                const args = try self.frame_gpa.create(Args);
-                args.* = .{ .source = source, .target = target };
-                try self.reg.add(self.world.io, self.world_gpa, .{
-                    .ptr = args,
-                    .run = (struct {
-                        fn run(ptr: *anyopaque, world: *World) EcsError!void {
-                            const a: *Args = @ptrCast(@alignCast(ptr));
-                            try world.addRelation(R, a.source, a.target);
-                        }
-                    }).run,
-                });
-            }
-
-            pub fn removeRelation(self: *const Self, comptime R: type, source: Entity, target: Entity) EcsError!void {
-                const Args = struct { source: Entity, target: Entity };
-                const args = try self.frame_gpa.create(Args);
-                args.* = .{ .source = source, .target = target };
-                try self.reg.add(self.world.io, self.world_gpa, .{
-                    .ptr = args,
-                    .run = (struct {
-                        fn run(ptr: *anyopaque, world: *World) EcsError!void {
-                            const a: *Args = @ptrCast(@alignCast(ptr));
-                            _ = world.removeRelation(R, a.source, a.target);
-                        }
-                    }).run,
-                });
-            }
-
-            /// remove one or many components from entity
-            /// allows type or tuple of types.
-            pub fn remove(self: *const Self, entity: Entity, comptime C: anytype) EcsError!void {
-                const Info = @typeInfo(@TypeOf(C));
-
-                switch (Info) {
-                    .@"struct" => |str| {
-                        if (!str.is_tuple) @compileError("Components to be removed must be single type or tuple of types");
-
-                        const cmd = try removeBundleCommand(self.frame_gpa, entity, C);
-                        try self.reg.add(self.world.io, self.world_gpa, cmd);
-                    },
-                    else => {
-                        const cmd = try removeCommand(self.frame_gpa, entity, C);
-                        try self.reg.add(self.world.io, self.world_gpa, cmd);
-                    },
+            for (batches.items, 0..) |batch, i| {
+                var group: std.Io.Group = .init;
+                for (batch.items) |system_index| {
+                    const entry = graph.entryAt(system_index).*;
+                    const sys = self.systems.getPtr(entry.id).?;
+                    const locals = self.locals.getPtr(entry.id).?;
+                    std.Io.Group.async(&group, world.io, executeSystem, .{ sys, locals, world, i });
                 }
+                try group.await(world.io);
+                world.world_tick +%= 1;
             }
 
-            /// add a subcommand
-            pub fn add(self: *const Self, cmd: Command) EcsError!void {
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
+            const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
+            set.run_time_ns = @divTrunc(set.run_time_ns + total, 2);
+            set.batch_count = batches.items.len;
+        }
+
+        fn executeSystem(sys: *OpaqueSystem, locals: *LocalRegistry(DefaultFlagInt), world: *World, batch_id: usize) void {
+            const start = std.Io.Clock.Timestamp.now(world.io, .awake);
+
+            if (sys.run(sys.ptr, world, locals, sys.last_run_tick)) |_| {
+                sys.last_run_tick = world.world_tick;
+            } else |err| {
+                std.log.scoped(.knoedel).warn("system failed with: `{any}` @`{s}`", .{ err, sys.debug });
             }
 
-            /// add a component to entity, overwritting existing
-            pub fn insert(self: *const Self, entity: Entity, comp: anytype) EcsError!void {
-                const cmd = try insertCommand(self.frame_gpa, entity, comp);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
+            const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
+            sys.run_time_ns = total; // @divTrunc(sys.run_time_ns + total, 2);
+            sys.batch_id = batch_id;
+        }
+    };
+
+    pub fn And(
+        comptime asys: SystemRegistry.ConditionFn,
+        comptime bsys: SystemRegistry.ConditionFn,
+    ) SystemRegistry.ConditionFn {
+        return (struct {
+            fn and_con(world: *World, locals: *ResourceRegistry(DefaultFlagInt)) EcsError!bool {
+                const a = try asys(world, locals);
+                const b = try bsys(world, locals);
+                return a and b;
+            }
+        }).and_con;
+    }
+
+    pub fn Or(
+        comptime asys: SystemRegistry.ConditionFn,
+        comptime bsys: SystemRegistry.ConditionFn,
+    ) SystemRegistry.ConditionFn {
+        return (struct {
+            fn or_cond(world: *World, locals: *ResourceRegistry(DefaultFlagInt)) EcsError!bool {
+                const a = try asys(world, locals);
+                const b = try bsys(world, locals);
+                return a or b;
+            }
+        }).or_cond;
+    }
+
+    pub fn Res(comptime R: type) type {
+        return struct {
+            const Self = @This();
+            const _read = [1]u32{hashType(R)};
+            inner: *const R = undefined,
+
+            pub fn fromWorld(world: *const World) EcsError!Self {
+                var self = Self{};
+                self.inner = try world.resource(R);
+                return self;
             }
 
-            /// Insert raw component bytes into an entity by flag. Used for deserialization.
-            pub fn insertRaw(self: *const Self, entity: Entity, flag: HeapFlagSet(desc.FlagInt).Flag, bytes: []const u8) EcsError!void {
-                const cmd = try insertRawCommand(self.frame_gpa, entity, flag, bytes);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
+            pub inline fn get(self: *Self) *const R {
+                return self.inner;
             }
 
-            /// remove a component from an entity by runtime flag
-            pub fn removeRaw(self: *const Self, entity: Entity, flag: HeapFlagSet(desc.FlagInt).Flag) EcsError!void {
-                const cmd = try removeRawCommand(self.frame_gpa, entity, flag);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
+            pub fn addAccess(world: *World, access: *Access(DefaultFlagInt)) void {
+                const flag = world.resources.resource_flags.getFlag(R);
+                access.res_read_write.insert(flag);
             }
+        };
+    }
 
-            /// add a resource, overwritting existing (calls `deinit` with alloc on res)
-            pub fn insertResource(self: *const Self, comp: anytype) EcsError!void {
-                const cmd = try insertResourceCommand(self.frame_gpa, comp);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
-            }
-
-            pub fn removeResource(self: *const Self, comp: anytype) EcsError!void {
-                const cmd = try removeResourceCommand(self.frame_gpa, comp);
-                try self.reg.add(self.world.io, self.world_gpa, cmd);
-            }
-
+    pub fn ResMut(comptime R: type) type {
+        return struct {
+            const Self = @This();
+            const _read = [1]u32{hashType(R)};
+            const _write = _read;
+            inner: *R = undefined,
             pub fn fromWorld(world: *World) EcsError!Self {
-                return Self{
-                    .reg = &world.commands,
-                    .world = world,
-                    .world_gpa = world.memtator.world(),
-                    .frame_gpa = world.memtator.frame(),
+                var self = Self{};
+                self.inner = try world.resource(R);
+                return self;
+            }
+
+            pub inline fn get(self: *Self) *R {
+                return self.inner;
+            }
+
+            pub fn addAccess(world: *World, access: *Access(DefaultFlagInt)) void {
+                const flag = world.resources.resource_flags.getFlag(R);
+                access.res_write.insert(flag);
+                access.res_read_write.insert(flag);
+            }
+        };
+    }
+
+    // --------------------------------------
+    // Allocation
+    // --------------------------------------
+    pub const Alloc = struct {
+        /// frame arena
+        frame: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+
+        pub fn fromWorld(world: *World) EcsError!Alloc {
+            return .{
+                .frame = world.memtator.frame(),
+                .gpa = world.memtator.parent,
+                .io = world.io,
+            };
+        }
+    };
+
+    // --------------------------------------
+    // commands
+    // --------------------------------------
+    pub const Commands = struct {
+        const Self = @This();
+        reg: *CommandRegistry,
+
+        /// # Frame Allocator
+        /// Arena bound to the lifetime of a single update frame. Leak everything!
+        frame_gpa: std.mem.Allocator,
+
+        /// # World Allocator
+        /// Arena bound to the liftime of the app.
+        world_gpa: std.mem.Allocator,
+
+        /// # Raw World
+        /// Unsafe world access.
+        world: *World,
+
+        /// checks if the entity is still valid
+        pub fn entityValid(self: *const Self, ent: Entity) bool {
+            return self.world.isValid(ent);
+        }
+
+        /// spawn something new
+        pub fn spawn(self: *const Self, bundle: anytype) EcsError!Entity {
+            const entity = self.world.nextEntityId();
+            const cmd = try insertCommand(self.frame_gpa, entity, bundle);
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+            return entity;
+        }
+
+        /// spawns an empty entity
+        pub fn spawnEmpty(self: *const Self) Entity {
+            return self.world.nextEntityId();
+        }
+
+        /// spawn with a specific pre-claimed entity id
+        pub fn spawnWithEntity(self: *const Self, entity: Entity, bundle: anytype) EcsError!void {
+            const cmd = try insertCommand(self.frame_gpa, entity, bundle);
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+        }
+
+        /// despawns an entity
+        pub fn despawn(self: *const Self, entity: Entity) EcsError!void {
+            const cmd = try despawnCommand(self.frame_gpa, entity);
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+        }
+
+        pub fn addRelation(self: *const Self, comptime R: type, source: Entity, target: Entity) EcsError!void {
+            const Args = struct { source: Entity, target: Entity };
+            const args = try self.frame_gpa.create(Args);
+            args.* = .{ .source = source, .target = target };
+            try self.reg.add(self.world.io, self.world_gpa, .{
+                .ptr = args,
+                .run = (struct {
+                    fn run(ptr: *anyopaque, world: *World) EcsError!void {
+                        const a: *Args = @ptrCast(@alignCast(ptr));
+                        try world.addRelation(R, a.source, a.target);
+                    }
+                }).run,
+            });
+        }
+
+        pub fn removeRelation(self: *const Self, comptime R: type, source: Entity, target: Entity) EcsError!void {
+            const Args = struct { source: Entity, target: Entity };
+            const args = try self.frame_gpa.create(Args);
+            args.* = .{ .source = source, .target = target };
+            try self.reg.add(self.world.io, self.world_gpa, .{
+                .ptr = args,
+                .run = (struct {
+                    fn run(ptr: *anyopaque, world: *World) EcsError!void {
+                        const a: *Args = @ptrCast(@alignCast(ptr));
+                        _ = world.removeRelation(R, a.source, a.target);
+                    }
+                }).run,
+            });
+        }
+
+        /// remove one or many components from entity
+        /// allows type or tuple of types.
+        pub fn remove(self: *const Self, entity: Entity, comptime C: anytype) EcsError!void {
+            const Info = @typeInfo(@TypeOf(C));
+
+            switch (Info) {
+                .@"struct" => |str| {
+                    if (!str.is_tuple) @compileError("Components to be removed must be single type or tuple of types");
+
+                    const cmd = try removeBundleCommand(self.frame_gpa, entity, C);
+                    try self.reg.add(self.world.io, self.world_gpa, cmd);
+                },
+                else => {
+                    const cmd = try removeCommand(self.frame_gpa, entity, C);
+                    try self.reg.add(self.world.io, self.world_gpa, cmd);
+                },
+            }
+        }
+
+        /// add a subcommand
+        pub fn add(self: *const Self, cmd: Command) EcsError!void {
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+        }
+
+        /// add a component to entity, overwritting existing
+        pub fn insert(self: *const Self, entity: Entity, comp: anytype) EcsError!void {
+            const cmd = try insertCommand(self.frame_gpa, entity, comp);
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+        }
+
+        /// Insert raw component bytes into an entity by flag. Used for deserialization.
+        pub fn insertRaw(self: *const Self, entity: Entity, flag: HeapFlagSet(DefaultFlagInt).Flag, bytes: []const u8) EcsError!void {
+            const cmd = try insertRawCommand(self.frame_gpa, entity, flag, bytes);
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+        }
+
+        /// remove a component from an entity by runtime flag
+        pub fn removeRaw(self: *const Self, entity: Entity, flag: HeapFlagSet(DefaultFlagInt).Flag) EcsError!void {
+            const cmd = try removeRawCommand(self.frame_gpa, entity, flag);
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+        }
+
+        /// add a resource, overwritting existing (calls `deinit` with alloc on res)
+        pub fn insertResource(self: *const Self, comp: anytype) EcsError!void {
+            const cmd = try insertResourceCommand(self.frame_gpa, comp);
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+        }
+
+        pub fn removeResource(self: *const Self, comp: anytype) EcsError!void {
+            const cmd = try removeResourceCommand(self.frame_gpa, comp);
+            try self.reg.add(self.world.io, self.world_gpa, cmd);
+        }
+
+        pub fn fromWorld(world: *World) EcsError!Self {
+            return Self{
+                .reg = &world.commands,
+                .world = world,
+                .world_gpa = world.memtator.world(),
+                .frame_gpa = world.memtator.frame(),
+            };
+        }
+    };
+
+    pub const CommandRegistry = struct {
+        const Self = @This();
+
+        mutex: std.Io.Mutex = .init,
+        queue: std.ArrayList(Command) = .empty,
+
+        /// Queue storage must use the world allocator; payloads may use the frame allocator.
+        pub fn add(self: *Self, io: std.Io, allocator: std.mem.Allocator, cmd: Command) EcsError!void {
+            try self.mutex.lock(io);
+            defer self.mutex.unlock(io);
+
+            try self.queue.append(allocator, cmd);
+        }
+
+        pub fn runAllUnsafe(self: *Self, world: *World) void {
+            var i: usize = 0;
+            while (i < self.queue.items.len) {
+                const cmd = self.queue.items[i];
+                cmd.run(cmd.ptr, world) catch |err| {
+                    std.log.scoped(.knoedel).warn("Command failed to run with `{any}`", .{err});
                 };
+
+                i += 1;
             }
-        };
+            self.queue.clearRetainingCapacity();
+        }
+    };
 
-        pub const CommandRegistry = struct {
-            const Self = @This();
-
-            mutex: std.Io.Mutex = .init,
-            queue: std.ArrayList(Command) = .empty,
-
-            /// Queue storage must use the world allocator; payloads may use the frame allocator.
-            pub fn add(self: *Self, io: std.Io, allocator: std.mem.Allocator, cmd: Command) EcsError!void {
-                try self.mutex.lock(io);
-                defer self.mutex.unlock(io);
-
-                try self.queue.append(allocator, cmd);
-            }
-
-            pub fn runAllUnsafe(self: *Self, world: *World) void {
-                var i: usize = 0;
-                while (i < self.queue.items.len) {
-                    const cmd = self.queue.items[i];
-                    cmd.run(cmd.ptr, world) catch |err| {
-                        std.log.scoped(.knoedel).warn("Command failed to run with `{any}`", .{err});
-                    };
-
-                    i += 1;
+    fn removeResourceCommand(comptime R: type) EcsError!Command {
+        return Command{
+            .ptr = undefined,
+            .run = (struct {
+                fn run(_: *anyopaque, world: *World) EcsError!void {
+                    try world.resources.remove(world.memtator.world(), R);
                 }
-                self.queue.clearRetainingCapacity();
-            }
+            }).run,
         };
+    }
 
-        fn removeResourceCommand(comptime R: type) EcsError!Command {
-            return Command{
-                .ptr = undefined,
-                .run = (struct {
-                    fn run(_: *anyopaque, world: *World) EcsError!void {
-                        try world.resources.remove(world.memtator.world(), R);
+    fn insertResourceCommand(allocator: std.mem.Allocator, res: anytype) EcsError!Command {
+        const ResourceType = @TypeOf(res);
+        const ptr = try allocator.create(ResourceType);
+        ptr.* = res;
+
+        return Command{
+            .ptr = ptr,
+            .run = (struct {
+                fn run(ctx: *anyopaque, world: *World) EcsError!void {
+                    const res_ptr: *ResourceType = @ptrCast(@alignCast(ctx));
+                    try world.addResource(res_ptr.*);
+                }
+            }).run,
+        };
+    }
+
+    fn despawnCommand(allocator: std.mem.Allocator, entity: Entity) EcsError!Command {
+        const ptr = try allocator.create(Entity);
+        ptr.* = entity;
+
+        return Command{
+            .ptr = ptr,
+            .run = (struct {
+                fn run(ctx: *anyopaque, world: *World) EcsError!void {
+                    const ent: *Entity = @ptrCast(@alignCast(ctx));
+                    try world.despawn(ent.*);
+                }
+            }).run,
+        };
+    }
+
+    fn removeCommand(allocator: std.mem.Allocator, entity: Entity, comptime C: type) EcsError!Command {
+        const ptr = try allocator.create(Entity);
+        ptr.* = entity;
+
+        return Command{
+            .ptr = ptr,
+            .run = (struct {
+                fn run(ctx: *anyopaque, world: *World) EcsError!void {
+                    const ent: *Entity = @ptrCast(@alignCast(ctx));
+                    if (world.isValid(ent.*)) {
+                        const flag = world.components.component_flags.getFlag(C);
+
+                        if (world.hooks.remove_hooks.contains(flag)) {
+                            const comp = world.components.getSingle(ent.*, C) orelse return;
+                            try world.hooks.runRemoveHook(flag, comp, ent.*, world);
+                        }
+
+                        try world.components.remove(world.memtator.world(), ent.*, C);
                     }
-                }).run,
-            };
-        }
+                }
+            }).run,
+        };
+    }
 
-        fn insertResourceCommand(allocator: std.mem.Allocator, res: anytype) EcsError!Command {
-            const ResourceType = @TypeOf(res);
-            const ptr = try allocator.create(ResourceType);
-            ptr.* = res;
+    fn removeBundleCommand(allocator: std.mem.Allocator, entity: Entity, comptime B: anytype) EcsError!Command {
+        const ptr = try allocator.create(Entity);
+        ptr.* = entity;
 
-            return Command{
-                .ptr = ptr,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const res_ptr: *ResourceType = @ptrCast(@alignCast(ctx));
-                        try world.addResource(res_ptr.*);
-                    }
-                }).run,
-            };
-        }
-
-        fn despawnCommand(allocator: std.mem.Allocator, entity: Entity) EcsError!Command {
-            const ptr = try allocator.create(Entity);
-            ptr.* = entity;
-
-            return Command{
-                .ptr = ptr,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const ent: *Entity = @ptrCast(@alignCast(ctx));
-                        try world.despawn(ent.*);
-                    }
-                }).run,
-            };
-        }
-
-        fn removeCommand(allocator: std.mem.Allocator, entity: Entity, comptime C: type) EcsError!Command {
-            const ptr = try allocator.create(Entity);
-            ptr.* = entity;
-
-            return Command{
-                .ptr = ptr,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const ent: *Entity = @ptrCast(@alignCast(ctx));
-                        if (world.isValid(ent.*)) {
-                            const flag = world.components.component_flags.getFlag(C);
+        return Command{
+            .ptr = ptr,
+            .run = (struct {
+                fn run(ctx: *anyopaque, world: *World) EcsError!void {
+                    const ent: *Entity = @ptrCast(@alignCast(ctx));
+                    if (world.isValid(ent.*)) {
+                        inline for (B) |CompType| {
+                            const flag = world.components.component_flags.getFlag(CompType);
 
                             if (world.hooks.remove_hooks.contains(flag)) {
-                                const comp = world.components.getSingle(ent.*, C) orelse return;
+                                const comp = world.components.getSingle(ent.*, CompType) orelse return;
                                 try world.hooks.runRemoveHook(flag, comp, ent.*, world);
                             }
 
-                            try world.components.remove(world.memtator.world(), ent.*, C);
+                            try world.components.remove(world.memtator.world(), ent.*, CompType);
                         }
                     }
-                }).run,
-            };
-        }
+                }
+            }).run,
+        };
+    }
 
-        fn removeBundleCommand(allocator: std.mem.Allocator, entity: Entity, comptime B: anytype) EcsError!Command {
-            const ptr = try allocator.create(Entity);
-            ptr.* = entity;
-
-            return Command{
-                .ptr = ptr,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const ent: *Entity = @ptrCast(@alignCast(ctx));
-                        if (world.isValid(ent.*)) {
-                            inline for (B) |CompType| {
-                                const flag = world.components.component_flags.getFlag(CompType);
-
-                                if (world.hooks.remove_hooks.contains(flag)) {
-                                    const comp = world.components.getSingle(ent.*, CompType) orelse return;
-                                    try world.hooks.runRemoveHook(flag, comp, ent.*, world);
-                                }
-
-                                try world.components.remove(world.memtator.world(), ent.*, CompType);
-                            }
-                        }
-                    }
-                }).run,
-            };
-        }
-
-        fn insertRawCommand(allocator: std.mem.Allocator, entity: Entity, flag: HeapFlagSet(desc.FlagInt).Flag, bytes: []const u8) EcsError!Command {
-            const CompFlag = HeapFlagSet(desc.FlagInt).Flag;
-            const Args = struct {
-                ent: Entity,
-                flag: CompFlag,
-                data: []const u8,
-            };
-
-            const args = try allocator.create(Args);
-            // copy bytes to frame allocator so they outlive the caller's buffer
-            const data_copy = try allocator.alloc(u8, bytes.len);
-            @memcpy(data_copy, bytes);
-            args.* = .{ .ent = entity, .flag = flag, .data = data_copy };
-
-            return Command{
-                .ptr = args,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const a: *Args = @ptrCast(@alignCast(ctx));
-                        if (world.isValid(a.ent)) {
-                            try world.components.addRaw(world.memtator.world(), world.world_tick, a.ent, a.flag, a.data);
-                        }
-                    }
-                }).run,
-            };
-        }
-
-        fn removeRawCommand(allocator: std.mem.Allocator, entity: Entity, flag: HeapFlagSet(desc.FlagInt).Flag) EcsError!Command {
-            const CompFlag = HeapFlagSet(desc.FlagInt).Flag;
-            const Args = struct {
-                ent: Entity,
-                flag: CompFlag,
-            };
-
-            const args = try allocator.create(Args);
-            args.* = .{ .ent = entity, .flag = flag };
-
-            return Command{
-                .ptr = args,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const a: *Args = @ptrCast(@alignCast(ctx));
-                        if (!world.isValid(a.ent)) return;
-                        if (world.hooks.remove_hooks.contains(a.flag)) {
-                            if (world.components.getSingleOpaque(a.ent, a.flag)) |comp| {
-                                try world.hooks.runRemoveHook(a.flag, comp, a.ent, world);
-                            }
-                        }
-                        try world.components.removeByFlag(world.memtator.world(), a.ent, a.flag);
-                    }
-                }).run,
-            };
-        }
-
-        fn insertCommand(allocator: std.mem.Allocator, entity: Entity, bundle: anytype) EcsError!Command {
-            switch (@typeInfo(@TypeOf(bundle))) {
-                .@"struct", .@"enum", .@"union" => {},
-                else => @compileError("a component must be a struct, enum, union, or tuple of components"),
-            }
-
-            const ArgType = @TypeOf(bundle);
-            const Args = struct {
-                ent: Entity,
-                bundle: ArgType,
-            };
-
-            var arg_ptr = try allocator.create(Args);
-            arg_ptr.bundle = bundle;
-            arg_ptr.ent = entity;
-
-            return Command{
-                .ptr = arg_ptr,
-                .run = (struct {
-                    fn run(ctx: *anyopaque, world: *World) EcsError!void {
-                        const args: *Args = @ptrCast(@alignCast(ctx));
-
-                        if (!isTuple(ArgType)) {
-                            switch (@typeInfo(@TypeOf(bundle))) {
-                                .@"struct" => {},
-                                .@"enum" => {},
-                                .@"union" => {},
-                                else => @compileError("component in insert must be of type struct/enum/union, `" ++ @typeName(@TypeOf(bundle)) ++ "` given"),
-                            }
-
-                            const flag = world.components.component_flags.getFlag(@TypeOf(bundle));
-                            try world.hooks.runAddedHook(flag, &args.bundle, args.ent, world);
-                            if (@hasDecl(ArgType, "Required")) {
-                                try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, ArgType.Required);
-                            }
-                            try world.components.add(world.memtator.world(), world.world_tick, args.ent, args.bundle);
-                            return;
-                        }
-
-                        inline for (args.bundle, 0..) |comp, i| {
-                            const CompType: type = @TypeOf(comp);
-
-                            switch (@typeInfo(CompType)) {
-                                .@"struct" => {},
-                                .@"enum" => {},
-                                .@"union" => {},
-                                else => @compileError("component in bundle must be of type struct/enum/union, `" ++ @typeName(CompType) ++ "` given"),
-                            }
-
-                            if (comptime isTuple(CompType)) @compileError("nested component bundles are not supported");
-
-                            // hooks
-                            const info = @typeInfo(ArgType);
-                            if (!info.@"struct".field_attrs[i].@"comptime") {
-                                const flag = world.components.component_flags.getFlag(CompType);
-                                try world.hooks.runAddedHook(flag, &args.bundle[i], args.ent, world);
-                            }
-
-                            // required comps
-                            if (@hasDecl(CompType, "Required")) {
-                                inline for (CompType.Required) |req| {
-                                    const ReqType = @TypeOf(req);
-                                    const ReqInfo = @typeInfo(ReqType);
-
-                                    switch (ReqInfo) {
-                                        .@"struct" => {},
-                                        .@"enum" => {},
-                                        .@"union" => {},
-                                        else => |ty| @compileError("Required Component must be struct or enum, found " ++ @tagName(ty)),
-                                    }
-                                }
-
-                                try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, CompType.Required);
-                            }
-                        }
-
-                        try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, args.bundle);
-                    }
-                }).run,
-            };
-        }
-
-        pub const CommandFn = *const fn (ctx: *anyopaque, world: *World) EcsError!void;
-
-        pub const Command = struct {
-            ptr: *anyopaque,
-            run: CommandFn,
+    fn insertRawCommand(allocator: std.mem.Allocator, entity: Entity, flag: HeapFlagSet(DefaultFlagInt).Flag, bytes: []const u8) EcsError!Command {
+        const CompFlag = HeapFlagSet(DefaultFlagInt).Flag;
+        const Args = struct {
+            ent: Entity,
+            flag: CompFlag,
+            data: []const u8,
         };
 
-        pub fn QueryF(comptime Q: type, filter: Filter) type {
-            return IQueryStructFilteredNew(desc, Q, filter);
+        const args = try allocator.create(Args);
+        // copy bytes to frame allocator so they outlive the caller's buffer
+        const data_copy = try allocator.alloc(u8, bytes.len);
+        @memcpy(data_copy, bytes);
+        args.* = .{ .ent = entity, .flag = flag, .data = data_copy };
+
+        return Command{
+            .ptr = args,
+            .run = (struct {
+                fn run(ctx: *anyopaque, world: *World) EcsError!void {
+                    const a: *Args = @ptrCast(@alignCast(ctx));
+                    if (world.isValid(a.ent)) {
+                        try world.components.addRaw(world.memtator.world(), world.world_tick, a.ent, a.flag, a.data);
+                    }
+                }
+            }).run,
+        };
+    }
+
+    fn removeRawCommand(allocator: std.mem.Allocator, entity: Entity, flag: HeapFlagSet(DefaultFlagInt).Flag) EcsError!Command {
+        const CompFlag = HeapFlagSet(DefaultFlagInt).Flag;
+        const Args = struct {
+            ent: Entity,
+            flag: CompFlag,
+        };
+
+        const args = try allocator.create(Args);
+        args.* = .{ .ent = entity, .flag = flag };
+
+        return Command{
+            .ptr = args,
+            .run = (struct {
+                fn run(ctx: *anyopaque, world: *World) EcsError!void {
+                    const a: *Args = @ptrCast(@alignCast(ctx));
+                    if (!world.isValid(a.ent)) return;
+                    if (world.hooks.remove_hooks.contains(a.flag)) {
+                        if (world.components.getSingleOpaque(a.ent, a.flag)) |comp| {
+                            try world.hooks.runRemoveHook(a.flag, comp, a.ent, world);
+                        }
+                    }
+                    try world.components.removeByFlag(world.memtator.world(), a.ent, a.flag);
+                }
+            }).run,
+        };
+    }
+
+    fn insertCommand(allocator: std.mem.Allocator, entity: Entity, bundle: anytype) EcsError!Command {
+        switch (@typeInfo(@TypeOf(bundle))) {
+            .@"struct", .@"enum", .@"union" => {},
+            else => @compileError("a component must be a struct, enum, union, or tuple of components"),
         }
 
-        pub fn Query(comptime Q: type) type {
-            return IQueryStructFilteredNew(desc, Q, .empty);
-        }
+        const ArgType = @TypeOf(bundle);
+        const Args = struct {
+            ent: Entity,
+            bundle: ArgType,
+        };
+
+        var arg_ptr = try allocator.create(Args);
+        arg_ptr.bundle = bundle;
+        arg_ptr.ent = entity;
+
+        return Command{
+            .ptr = arg_ptr,
+            .run = (struct {
+                fn run(ctx: *anyopaque, world: *World) EcsError!void {
+                    const args: *Args = @ptrCast(@alignCast(ctx));
+
+                    if (!isTuple(ArgType)) {
+                        switch (@typeInfo(@TypeOf(bundle))) {
+                            .@"struct" => {},
+                            .@"enum" => {},
+                            .@"union" => {},
+                            else => @compileError("component in insert must be of type struct/enum/union, `" ++ @typeName(@TypeOf(bundle)) ++ "` given"),
+                        }
+
+                        const flag = world.components.component_flags.getFlag(@TypeOf(bundle));
+                        try world.hooks.runAddedHook(flag, &args.bundle, args.ent, world);
+                        if (@hasDecl(ArgType, "Required")) {
+                            try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, ArgType.Required);
+                        }
+                        try world.components.add(world.memtator.world(), world.world_tick, args.ent, args.bundle);
+                        return;
+                    }
+
+                    inline for (args.bundle, 0..) |comp, i| {
+                        const CompType: type = @TypeOf(comp);
+
+                        switch (@typeInfo(CompType)) {
+                            .@"struct" => {},
+                            .@"enum" => {},
+                            .@"union" => {},
+                            else => @compileError("component in bundle must be of type struct/enum/union, `" ++ @typeName(CompType) ++ "` given"),
+                        }
+
+                        if (comptime isTuple(CompType)) @compileError("nested component bundles are not supported");
+
+                        // hooks
+                        const info = @typeInfo(ArgType);
+                        if (!info.@"struct".field_attrs[i].@"comptime") {
+                            const flag = world.components.component_flags.getFlag(CompType);
+                            try world.hooks.runAddedHook(flag, &args.bundle[i], args.ent, world);
+                        }
+
+                        // required comps
+                        if (@hasDecl(CompType, "Required")) {
+                            inline for (CompType.Required) |req| {
+                                const ReqType = @TypeOf(req);
+                                const ReqInfo = @typeInfo(ReqType);
+
+                                switch (ReqInfo) {
+                                    .@"struct" => {},
+                                    .@"enum" => {},
+                                    .@"union" => {},
+                                    else => |ty| @compileError("Required Component must be struct or enum, found " ++ @tagName(ty)),
+                                }
+                            }
+
+                            try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, CompType.Required);
+                        }
+                    }
+
+                    try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, args.bundle);
+                }
+            }).run,
+        };
+    }
+
+    pub const CommandFn = *const fn (ctx: *anyopaque, world: *World) EcsError!void;
+
+    pub const Command = struct {
+        ptr: *anyopaque,
+        run: CommandFn,
     };
-}
+
+    pub fn QueryF(comptime Q: type, filter: Filter) type {
+        return IQueryStructFilteredNew(Q, filter);
+    }
+
+    pub fn Query(comptime Q: type) type {
+        return IQueryStructFilteredNew(Q, .empty);
+    }
+};
 
 const ArchEntry = struct {
     arch_id: u32,
@@ -4298,24 +4300,24 @@ fn addFilterAccess(
         },
         .@"and", .@"or" => |children| {
             inline for (children) |child| {
-                addFilterAccess(FlagInt, &child, flags, access);
+                addFilterAccess(DefaultFlagInt, &child, flags, access);
             }
         },
         .empty => {},
     }
 }
 
-pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: type, comptime filter: Filter) type {
+pub fn IQueryStructFilteredNew(comptime QueryStruct: type, comptime filter: Filter) type {
     return struct {
         const Self = @This();
-        const FlagSet = HeapFlagSet(desc.FlagInt);
+        const FlagSet = HeapFlagSet(DefaultFlagInt);
 
-        state: *QueryState(desc.FlagInt, QueryStruct, filter),
-        reg: *ComponentRegistry(desc.FlagInt),
+        state: *QueryState(DefaultFlagInt, QueryStruct, filter),
+        reg: *ComponentRegistry(DefaultFlagInt),
         world_tick: u32,
         last_run_tick: u32,
 
-        pub fn addAccess(world: *App(desc), access: *Access(desc.FlagInt)) void {
+        pub fn addAccess(world: *App, access: *Access(DefaultFlagInt)) void {
             const flags = &world.components.component_flags;
             const QueryInfo = @typeInfo(QueryStruct);
             inline for (QueryInfo.@"struct".field_types) |f_type| {
@@ -4338,16 +4340,16 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
                     else => {},
                 }
             }
-            addFilterAccess(desc.FlagInt, &filter, flags, access);
+            addFilterAccess(DefaultFlagInt, &filter, flags, access);
         }
 
-        pub fn iter(self: *const Self) QueryIter(desc.FlagInt, QueryStruct, &filter) {
-            return QueryIter(desc.FlagInt, QueryStruct, &filter){
+        pub fn iter(self: *const Self) QueryIter(DefaultFlagInt, QueryStruct, &filter) {
+            return QueryIter(DefaultFlagInt, QueryStruct, &filter){
                 .flags = &self.reg.component_flags,
                 .access_sets = &self.state.access_sets,
                 .world_tick = self.world_tick,
                 .last_run_tick = self.last_run_tick,
-                .arch_iter = ArchSopeIter(desc.FlagInt, filter.IsArchOnly()){
+                .arch_iter = ArchSopeIter(DefaultFlagInt, filter.IsArchOnly()){
                     .matched_archtypes = self.state.matched_archtypes.items,
                     .reg = self.reg.archtypes.items,
                 },
@@ -4406,8 +4408,8 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
             self.last_run_tick = tick;
         }
 
-        pub fn fromLocal(world: *App(desc), locals: *ResourceRegistry(desc.FlagInt)) EcsError!Self {
-            const QS = QueryState(desc.FlagInt, QueryStruct, filter);
+        pub fn fromLocal(world: *App, locals: *ResourceRegistry(DefaultFlagInt)) EcsError!Self {
+            const QS = QueryState(DefaultFlagInt, QueryStruct, filter);
             const state: *QS = try locals.getOrDefault(world.memtator.world(), QS);
 
             if (state.created_on == null) {
@@ -4431,8 +4433,8 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
             };
         }
 
-        pub fn fromWorld(world: *App(desc)) EcsError!Self {
-            const QS = QueryState(desc.FlagInt, QueryStruct, filter);
+        pub fn fromWorld(world: *App) EcsError!Self {
+            const QS = QueryState(DefaultFlagInt, QueryStruct, filter);
             const frame_gpa = world.memtator.frame();
             const state: *QS = try frame_gpa.create(QS);
 
@@ -4453,149 +4455,145 @@ pub fn IQueryStructFilteredNew(comptime desc: AppDesc, comptime QueryStruct: typ
     };
 }
 
-pub fn HookRegistry(desc: AppDesc) type {
-    return struct {
-        has_add_hook: FlagSet.Set = .{},
-        has_remove_hook: FlagSet.Set = .{},
-        has_despawn_hook: FlagSet.Set = .{},
-        // --------------------
-        add_hooks: std.AutoHashMapUnmanaged(FlagSet.Flag, std.ArrayList(Hook)) = .empty,
-        remove_hooks: std.AutoHashMapUnmanaged(FlagSet.Flag, std.ArrayList(Hook)) = .empty,
-        despawn_hooks: std.AutoHashMapUnmanaged(FlagSet.Flag, std.ArrayList(Hook)) = .empty,
+pub const HookRegistry = struct {
+    has_add_hook: FlagSet.Set = .{},
+    has_remove_hook: FlagSet.Set = .{},
+    has_despawn_hook: FlagSet.Set = .{},
+    // --------------------
+    add_hooks: std.AutoHashMapUnmanaged(FlagSet.Flag, std.ArrayList(Hook)) = .empty,
+    remove_hooks: std.AutoHashMapUnmanaged(FlagSet.Flag, std.ArrayList(Hook)) = .empty,
+    despawn_hooks: std.AutoHashMapUnmanaged(FlagSet.Flag, std.ArrayList(Hook)) = .empty,
 
-        const Self = @This();
-        const World = App(desc);
-        const FlagSet = HeapFlagSet(desc.FlagInt);
-        pub const HookFn = *const fn (*anyopaque, Entity, *World) EcsError!void;
-        pub const Hook = struct { run: HookFn };
+    const Self = @This();
+    const World = App;
+    const FlagSet = HeapFlagSet(DefaultFlagInt);
+    pub const HookFn = *const fn (*anyopaque, Entity, *World) EcsError!void;
+    pub const Hook = struct { run: HookFn };
 
-        pub fn releaseAllHookRegistryMemory(self: *Self, gpa: std.mem.Allocator) void {
-            var addHookIterator = self.add_hooks.iterator();
-            while (addHookIterator.next()) |hookListEntry| {
-                hookListEntry.value_ptr.deinit(gpa);
+    pub fn releaseAllHookRegistryMemory(self: *Self, gpa: std.mem.Allocator) void {
+        var addHookIterator = self.add_hooks.iterator();
+        while (addHookIterator.next()) |hookListEntry| {
+            hookListEntry.value_ptr.deinit(gpa);
+        }
+        self.add_hooks.deinit(gpa);
+        var removeHookIterator = self.remove_hooks.iterator();
+        while (removeHookIterator.next()) |hookListEntry| {
+            hookListEntry.value_ptr.deinit(gpa);
+        }
+        self.remove_hooks.deinit(gpa);
+        var despawnHookIterator = self.despawn_hooks.iterator();
+        while (despawnHookIterator.next()) |hookListEntry| {
+            hookListEntry.value_ptr.deinit(gpa);
+        }
+        self.despawn_hooks.deinit(gpa);
+    }
+
+    pub fn clear(self: *Self, gpa: std.mem.Allocator) void {
+        self.releaseAllHookRegistryMemory(gpa);
+        self.has_add_hook = .{};
+        self.has_remove_hook = .{};
+        self.has_despawn_hook = .{};
+        self.add_hooks = .empty;
+        self.remove_hooks = .empty;
+        self.despawn_hooks = .empty;
+    }
+
+    pub fn runAddedHook(self: *Self, flag: FlagSet.Flag, comp: *anyopaque, entity: Entity, world: *World) !void {
+        const hooks = self.add_hooks.get(flag) orelse return;
+        for (hooks.items) |hook| try hook.run(comp, entity, world);
+    }
+
+    pub fn runRemoveHook(self: *Self, flag: FlagSet.Flag, comp: *anyopaque, entity: Entity, world: *World) !void {
+        const hooks = self.remove_hooks.get(flag) orelse return;
+        for (hooks.items) |hook| try hook.run(comp, entity, world);
+    }
+
+    pub fn runDespawnHook(self: *Self, flag: FlagSet.Flag, comp: *anyopaque, entity: Entity, world: *World) !void {
+        const hooks = self.despawn_hooks.get(flag) orelse return;
+        for (hooks.items) |hook| try hook.run(comp, entity, world);
+    }
+
+    pub fn OnRemoveComp(
+        self: *Self,
+        world: *App,
+        gpa: std.mem.Allocator,
+        comptime T: type,
+        comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
+    ) EcsError!void {
+        const hook = Hook{ .run = (struct {
+            fn run(ptr: *anyopaque, entity: Entity, w: *World) EcsError!void {
+                const comp: *T = @ptrCast(@alignCast(ptr));
+                try hook_fn(comp, entity, w);
             }
-            self.add_hooks.deinit(gpa);
-            var removeHookIterator = self.remove_hooks.iterator();
-            while (removeHookIterator.next()) |hookListEntry| {
-                hookListEntry.value_ptr.deinit(gpa);
+        }).run };
+
+        const flag = world.components.component_flags.getFlag(T);
+        self.has_remove_hook.insert(flag);
+
+        const res = try self.remove_hooks.getOrPut(gpa, flag);
+        if (!res.found_existing) res.value_ptr.* = .empty;
+        try res.value_ptr.append(gpa, hook);
+    }
+
+    pub fn OnDespawnComp(
+        self: *Self,
+        world: *App,
+        gpa: std.mem.Allocator,
+        comptime T: type,
+        comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
+    ) EcsError!void {
+        const hook = Hook{ .run = (struct {
+            fn run(ptr: *anyopaque, entity: Entity, w: *World) EcsError!void {
+                const comp: *T = @ptrCast(@alignCast(ptr));
+                try hook_fn(comp, entity, w);
             }
-            self.remove_hooks.deinit(gpa);
-            var despawnHookIterator = self.despawn_hooks.iterator();
-            while (despawnHookIterator.next()) |hookListEntry| {
-                hookListEntry.value_ptr.deinit(gpa);
+        }).run };
+
+        const flag = world.components.component_flags.getFlag(T);
+        self.has_despawn_hook.insert(flag);
+
+        const res = try self.despawn_hooks.getOrPut(gpa, flag);
+        if (!res.found_existing) res.value_ptr.* = .empty;
+        try res.value_ptr.append(gpa, hook);
+    }
+
+    pub fn OnAddComp(
+        self: *Self,
+        world: *App,
+        gpa: std.mem.Allocator,
+        comptime T: type,
+        comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
+    ) EcsError!void {
+        const hook = Hook{ .run = (struct {
+            fn run(ptr: *anyopaque, entity: Entity, w: *World) EcsError!void {
+                const comp: *T = @ptrCast(@alignCast(ptr));
+                try hook_fn(comp, entity, w);
             }
-            self.despawn_hooks.deinit(gpa);
-        }
+        }).run };
 
-        pub fn clear(self: *Self, gpa: std.mem.Allocator) void {
-            self.releaseAllHookRegistryMemory(gpa);
-            self.has_add_hook = .{};
-            self.has_remove_hook = .{};
-            self.has_despawn_hook = .{};
-            self.add_hooks = .empty;
-            self.remove_hooks = .empty;
-            self.despawn_hooks = .empty;
-        }
+        const flag = world.components.component_flags.getFlag(T);
+        self.has_add_hook.insert(flag);
 
-        pub fn runAddedHook(self: *Self, flag: FlagSet.Flag, comp: *anyopaque, entity: Entity, world: *World) !void {
-            const hooks = self.add_hooks.get(flag) orelse return;
-            for (hooks.items) |hook| try hook.run(comp, entity, world);
-        }
+        const res = try self.add_hooks.getOrPut(gpa, flag);
+        if (!res.found_existing) res.value_ptr.* = .empty;
+        try res.value_ptr.append(gpa, hook);
+    }
+};
 
-        pub fn runRemoveHook(self: *Self, flag: FlagSet.Flag, comp: *anyopaque, entity: Entity, world: *World) !void {
-            const hooks = self.remove_hooks.get(flag) orelse return;
-            for (hooks.items) |hook| try hook.run(comp, entity, world);
-        }
+pub const WorldAccess = struct {
+    /// Full world access
+    inner: *App,
 
-        pub fn runDespawnHook(self: *Self, flag: FlagSet.Flag, comp: *anyopaque, entity: Entity, world: *World) !void {
-            const hooks = self.despawn_hooks.get(flag) orelse return;
-            for (hooks.items) |hook| try hook.run(comp, entity, world);
-        }
+    pub fn addAccess(_: *App, access: *Access(DefaultFlagInt)) void {
+        access.res_read_write = .full;
+        access.res_write = .full;
+        access.comp_read_write = .full;
+        access.comp_write = .full;
+    }
 
-        pub fn OnRemoveComp(
-            self: *Self,
-            world: *App(desc),
-            gpa: std.mem.Allocator,
-            comptime T: type,
-            comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
-        ) EcsError!void {
-            const hook = Hook{ .run = (struct {
-                fn run(ptr: *anyopaque, entity: Entity, w: *World) EcsError!void {
-                    const comp: *T = @ptrCast(@alignCast(ptr));
-                    try hook_fn(comp, entity, w);
-                }
-            }).run };
-
-            const flag = world.components.component_flags.getFlag(T);
-            self.has_remove_hook.insert(flag);
-
-            const res = try self.remove_hooks.getOrPut(gpa, flag);
-            if (!res.found_existing) res.value_ptr.* = .empty;
-            try res.value_ptr.append(gpa, hook);
-        }
-
-        pub fn OnDespawnComp(
-            self: *Self,
-            world: *App(desc),
-            gpa: std.mem.Allocator,
-            comptime T: type,
-            comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
-        ) EcsError!void {
-            const hook = Hook{ .run = (struct {
-                fn run(ptr: *anyopaque, entity: Entity, w: *World) EcsError!void {
-                    const comp: *T = @ptrCast(@alignCast(ptr));
-                    try hook_fn(comp, entity, w);
-                }
-            }).run };
-
-            const flag = world.components.component_flags.getFlag(T);
-            self.has_despawn_hook.insert(flag);
-
-            const res = try self.despawn_hooks.getOrPut(gpa, flag);
-            if (!res.found_existing) res.value_ptr.* = .empty;
-            try res.value_ptr.append(gpa, hook);
-        }
-
-        pub fn OnAddComp(
-            self: *Self,
-            world: *App(desc),
-            gpa: std.mem.Allocator,
-            comptime T: type,
-            comptime hook_fn: *const fn (*T, Entity, *World) EcsError!void,
-        ) EcsError!void {
-            const hook = Hook{ .run = (struct {
-                fn run(ptr: *anyopaque, entity: Entity, w: *World) EcsError!void {
-                    const comp: *T = @ptrCast(@alignCast(ptr));
-                    try hook_fn(comp, entity, w);
-                }
-            }).run };
-
-            const flag = world.components.component_flags.getFlag(T);
-            self.has_add_hook.insert(flag);
-
-            const res = try self.add_hooks.getOrPut(gpa, flag);
-            if (!res.found_existing) res.value_ptr.* = .empty;
-            try res.value_ptr.append(gpa, hook);
-        }
-    };
-}
-
-pub fn WorldAccess(desc: AppDesc) type {
-    return struct {
-        /// Full world access
-        inner: *App(desc),
-
-        pub fn addAccess(_: *App(desc), access: *Access(desc.FlagInt)) void {
-            access.res_read_write = .full;
-            access.res_write = .full;
-            access.comp_read_write = .full;
-            access.comp_write = .full;
-        }
-
-        pub fn fromWorld(app: *App(desc)) EcsError!@This() {
-            return .{
-                .inner = app,
-            };
-        }
-    };
-}
+    pub fn fromWorld(app: *App) EcsError!@This() {
+        return .{
+            .inner = app,
+        };
+    }
+};

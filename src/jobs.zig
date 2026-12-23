@@ -436,49 +436,46 @@ fn limitOf(requested: u16) u32 {
     return @intCast(if (cpus > 1) cpus - 1 else 1);
 }
 
-pub fn JobsExtension(comptime cfg: ecs.AppDesc) type {
-    const App = ecs.App(cfg);
+const App = ecs.App;
+
+pub fn initSystem(config: App.Res(Config), jobs: App.ResMut(Jobs), alloc: App.Alloc) !void {
+    try jobs.inner.init(alloc.gpa, alloc.io, config.inner.limit);
+    jobs.inner.state.?.blocking = config.inner.blocking;
+}
+
+/// Reaps finished jobs once per update. Results stay in their slots until the caller drains them.
+pub fn pumpSystem(jobs: App.ResMut(Jobs)) !void {
+    jobs.inner.pump();
+}
+
+pub fn shutdownSystem(jobs: App.ResMut(Jobs)) !void {
+    jobs.inner.shutdown();
+}
+
+pub fn JobsPlugin(comptime schedules: anytype) type {
     return struct {
-        pub fn initSystem(config: App.Res(Config), jobs: App.ResMut(Jobs), alloc: App.Alloc) !void {
-            try jobs.inner.init(alloc.gpa, alloc.io, config.inner.limit);
-            jobs.inner.state.?.blocking = config.inner.blocking;
+        pub fn installResources(app: *App) !void {
+            try app.addResource(Config{});
+            try app.addResource(Jobs{});
         }
 
-        /// Reaps finished jobs once per update. Results stay in their slots until the caller drains them.
-        pub fn pumpSystem(jobs: App.ResMut(Jobs)) !void {
-            jobs.inner.pump();
-        }
-
-        pub fn shutdownSystem(jobs: App.ResMut(Jobs)) !void {
-            jobs.inner.shutdown();
-        }
-
-        pub fn JobsPlugin(comptime schedules: anytype) type {
-            return struct {
-                pub fn installResources(app: *App) !void {
-                    try app.addResource(Config{});
-                    try app.addResource(Jobs{});
-                }
-
-                pub fn installSystems(app: *App) !void {
-                    try app.addSystem(schedules.init, &initSystem);
-                    try app.addSystem(schedules.pump, &pumpSystem);
-                    if (comptime @hasField(@TypeOf(schedules), "shutdown")) {
-                        if (@typeInfo(@TypeOf(schedules.shutdown)) == .optional) {
-                            if (schedules.shutdown) |shutdown_schedule| {
-                                try app.addSystem(shutdown_schedule, &shutdownSystem);
-                            }
-                        } else if (@TypeOf(schedules.shutdown) != @TypeOf(null)) {
-                            try app.addSystem(schedules.shutdown, &shutdownSystem);
-                        }
+        pub fn installSystems(app: *App) !void {
+            try app.addSystem(schedules.init, &initSystem);
+            try app.addSystem(schedules.pump, &pumpSystem);
+            if (comptime @hasField(@TypeOf(schedules), "shutdown")) {
+                if (@typeInfo(@TypeOf(schedules.shutdown)) == .optional) {
+                    if (schedules.shutdown) |shutdown_schedule| {
+                        try app.addSystem(shutdown_schedule, &shutdownSystem);
                     }
+                } else if (@TypeOf(schedules.shutdown) != @TypeOf(null)) {
+                    try app.addSystem(schedules.shutdown, &shutdownSystem);
                 }
+            }
+        }
 
-                pub fn plugin(app: *App) !void {
-                    try installResources(app);
-                    try installSystems(app);
-                }
-            };
+        pub fn plugin(app: *App) !void {
+            try installResources(app);
+            try installSystems(app);
         }
     };
 }
@@ -873,7 +870,7 @@ test "cancel while saturated reaps cleanly and allows resubmission" {
 }
 
 test "JobsPlugin installs resources, runs systems, and shuts down" {
-    const kn = @import("root.zig").Knoedel(.{});
+    const kn = @import("root.zig");
     const Schedule = enum { init, update, shutdown };
     const Plugin = kn.JobsPlugin(.{
         .init = Schedule.init,
@@ -881,7 +878,7 @@ test "JobsPlugin installs resources, runs systems, and shuts down" {
         .shutdown = Schedule.shutdown,
     });
 
-    const app = try kn.App.init(testing.allocator, testing.io);
+    const app = try kn.App.init(testing.allocator, testing.io, null);
     defer app.deinit();
     try app.addPlugin(Plugin);
 

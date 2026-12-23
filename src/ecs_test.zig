@@ -21,8 +21,8 @@ test "typed relationship indexes and endpoint lifecycle" {
     };
     const Many = struct {};
     const Marker = struct {};
-    const app = App(.{});
-    const world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     const commands = world.getCommands();
     const a = try commands.spawn(.{Marker{}});
@@ -154,8 +154,8 @@ test "many-target relationships unlink all indexes including self edges" {
 test "stable identities and entity remapping preserve generations" {
     const refs = @import("entity_refs.zig");
     const Marker = struct {};
-    const app = App(.{});
-    const world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     const commands = world.getCommands();
     const a = try commands.spawn(.{Marker{}});
@@ -189,7 +189,7 @@ test "change tracking uses independent consumers and preserves added ticks" {
     const Value = struct { n: u32 };
     const Tag = struct {};
     const Counts = struct { fast: u32 = 0, slow: u32 = 0 };
-    const app = App(.{});
+    const app = App;
     const Changed = app.QueryF(struct { value: *const Value }, .Changed(Value));
     const observers = struct {
         fn fast(q: Changed, counts: app.ResMut(Counts)) EcsError!void {
@@ -202,7 +202,7 @@ test "change tracking uses independent consumers and preserves added ticks" {
         }
     };
     const Schedule = enum { fast, slow };
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     try world.addResource(Counts{});
     try world.addSystem(Schedule.fast, &observers.fast);
@@ -240,8 +240,8 @@ test "change tracking uses independent consumers and preserves added ticks" {
 
 test "change tracking handles tick wrap" {
     const Value = struct { n: u32 };
-    const app = App(.{});
-    const world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     world.world_tick = std.math.maxInt(u32) - 1;
     const entity = world.nextEntityId();
@@ -258,7 +258,7 @@ test "change tracking handles tick wrap" {
 test "changes after an observer remain visible on its next run" {
     const Value = struct { n: u32 };
     const State = struct { observations: u32 = 0, wrote: bool = false };
-    const app = App(.{});
+    const app = App;
     const Observer = app.QueryF(struct { value: *const Value }, .Changed(Value));
     const Writer = app.Query(struct { value: *Value });
     const systems = struct {
@@ -278,7 +278,7 @@ test "changes after an observer remain visible on its next run" {
     };
     const Schedule = enum { update };
     for ([_]bool{ false, true }) |parallel| {
-        const world = try app.init(std.testing.allocator, testIo());
+        const world = try app.init(std.testing.allocator, testIo(), null);
         defer world.deinit();
         try world.addResource(State{});
         _ = try world.getCommands().spawn(.{Value{ .n = 1 }});
@@ -307,7 +307,7 @@ test "editor component registry queues lifecycle-aware edits" {
         pub const Required = .{Dependency{}};
     };
     const HookCount = struct { added: u32 = 0, removed: u32 = 0 };
-    const app = App(.{});
+    const app = App;
     const hooks = struct {
         fn added(_: *Value, _: Entity, world: *app) EcsError!void {
             (try world.resource(HookCount)).added += 1;
@@ -316,7 +316,7 @@ test "editor component registry queues lifecycle-aware edits" {
             (try world.resource(HookCount)).removed += 1;
         }
     };
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     try world.addResource(HookCount{});
     try world.addOnAddHook(Value, &hooks.added);
@@ -375,8 +375,8 @@ test "ecs" {
     const Bar = struct { n: i32 };
     const Baz = struct { n: i32 };
 
-    const app = App(.{});
-    var ecs = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var ecs = try app.init(std.testing.allocator, testIo(), null);
     defer ecs.deinit();
 
     const alloc = ecs.memtator.world();
@@ -423,8 +423,8 @@ test "ecs" {
 test "commands" {
     const Foo = struct { n: i32 };
 
-    const app = App(.{});
-    var ecs = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var ecs = try app.init(std.testing.allocator, testIo(), null);
     defer ecs.deinit();
 
     const cmd = ecs.getCommands();
@@ -434,7 +434,7 @@ test "commands" {
     try expect(ecs.entities.count == 1);
     try expect(entity.id() == 1);
 
-    const q = try App(.{}).Query(struct { entity: Entity, foo: *const Foo }).fromWorld(ecs);
+    const q = try App.Query(struct { entity: Entity, foo: *const Foo }).fromWorld(ecs);
     var view = q.iter();
 
     var count: u32 = 0;
@@ -452,8 +452,8 @@ test "system" {
     const Bar = struct { i: u32 };
     const Liz = struct { i: u32 = 0 };
 
-    const a = App(.{});
-    var world = try a.init(std.testing.allocator, testIo());
+    const a = App;
+    var world = try a.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
 
     // -------------
@@ -530,8 +530,8 @@ test "system" {
 }
 
 test "local" {
-    const app = App(.{});
-    var world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
 }
 
@@ -539,9 +539,9 @@ test "scheduler ignores skipped active dependencies" {
     const Counter = struct { calls: u32 = 0 };
     const Ran = struct { count: u32 = 0 };
 
-    const app = App(.{});
+    const app = App;
     inline for (.{ false, true }) |parallel| {
-        var world = try app.init(std.testing.allocator, testIo());
+        var world = try app.init(std.testing.allocator, testIo(), null);
         defer world.deinit();
 
         try world.addResource(Counter{});
@@ -550,7 +550,7 @@ test "scheduler ignores skipped active dependencies" {
         const Schedule = enum { update };
 
         const condition = (struct {
-            fn run(w: *app, _: *e.ResourceRegistry(u6)) EcsError!bool {
+            fn run(w: *app, _: *e.ResourceRegistry(e.DefaultFlagInt)) EcsError!bool {
                 const counter = try w.resource(Counter);
                 counter.calls += 1;
                 return counter.calls == 2;
@@ -588,8 +588,8 @@ test "test_resource" {
 
     const res = TestRes{ .a = 69 };
 
-    const app = App(.{});
-    var world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
 
     try world.addResource(res);
@@ -601,8 +601,8 @@ test "test_resource" {
 
 test "despawn removes only the requested entity" {
     const Foo = struct { n: u32 };
-    const app = App(.{});
-    var world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     const cmd = world.getCommands();
     const first = try cmd.spawn(.{Foo{ .n = 1 }});
@@ -619,8 +619,8 @@ test "despawn removes only the requested entity" {
 test "claimEntityId despawns existing slot generation" {
     const Foo = struct { n: i32 };
 
-    const app = App(.{});
-    var world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
 
     const cmd = world.getCommands();
@@ -644,8 +644,8 @@ test "claimEntityId despawns existing slot generation" {
 
 test "despawn ignores a stale entity after its slot is reused" {
     const Foo = struct { n: u32 };
-    const app = App(.{});
-    var world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     const cmd = world.getCommands();
     const original = try cmd.spawn(.{Foo{ .n = 1 }});
@@ -663,8 +663,8 @@ test "despawn ignores a stale entity after its slot is reused" {
 }
 
 test "world.deinit and despawn run OnDespawn hooks" {
-    const app = App(.{});
-    var world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var world = try app.init(std.testing.allocator, testIo(), null);
     const cmd = world.getCommands();
     // world.deinit is last because of the test
 
@@ -730,8 +730,8 @@ test "world.deinit and despawn run OnDespawn hooks" {
 test "temporary queries allocate match state from frame arena" {
     const Foo = struct { n: i32 };
 
-    const app = App(.{});
-    var world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
 
     const cmd = world.getCommands();
@@ -753,8 +753,8 @@ test "query filters support Or and Or3 shorthand" {
     const Bar = struct { n: i32 };
     const Baz = struct { n: i32 };
 
-    const app = App(.{});
-    var world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
 
     const foo_ent = world.nextEntityId();
@@ -803,10 +803,10 @@ test "scene codec exports only registered component codecs" {
     const Foo = struct { n: i32 };
     const Bar = struct { n: i32 };
 
-    const app = App(.{});
-    var src = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var src = try app.init(std.testing.allocator, testIo(), null);
     defer src.deinit();
-    var dst = try app.init(std.testing.allocator, testIo());
+    var dst = try app.init(std.testing.allocator, testIo(), null);
     defer dst.deinit();
 
     const foo_codec = struct {
@@ -910,10 +910,10 @@ test "scene codec exports entities before registered resources" {
     const Res = struct { n: i32 };
     const OtherRes = struct { n: i32 };
 
-    const app = App(.{});
-    var src = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    var src = try app.init(std.testing.allocator, testIo(), null);
     defer src.deinit();
-    var dst = try app.init(std.testing.allocator, testIo());
+    var dst = try app.init(std.testing.allocator, testIo(), null);
     defer dst.deinit();
 
     const i32_codec = struct {
@@ -1036,8 +1036,8 @@ test "archetype growth is geometric and preserves aligned data and ticks" {
     const Tag = struct {};
     const Mode = enum { bundle, single, raw, migration };
     inline for (std.meta.tags(Mode)) |mode| {
-        const app = App(.{});
-        const world = try app.init(std.testing.allocator, testIo());
+        const app = App;
+        const world = try app.init(std.testing.allocator, testIo(), null);
         defer world.deinit();
         const gpa = world.memtator.world();
         const flag = world.components.component_flags.getFlag(Value);
@@ -1081,8 +1081,8 @@ test "archetype growth is geometric and preserves aligned data and ticks" {
 test "full archetype overwrites retain storage and failed growth leaves no row" {
     const Value = struct { n: u32 };
     const Other = struct { n: u32 };
-    const app = App(.{});
-    const world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     const gpa = world.memtator.world();
     var first: Entity = .placeholder;
@@ -1124,11 +1124,11 @@ test "full archetype overwrites retain storage and failed growth leaves no row" 
 test "local queries initialized at tick zero reuse their match allocation" {
     const Value = struct { n: u32 };
     const Tag = struct {};
-    const app = App(.{});
-    const world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     const gpa = world.memtator.world();
-    var locals: e.ResourceRegistry(u6) = .{};
+    var locals: e.ResourceRegistry(e.DefaultFlagInt) = .{};
     defer locals.deinit(gpa);
     try world.components.add(gpa, 0, world.nextEntityId(), Value{ .n = 1 });
     const Q = app.Query(struct { value: *const Value });
@@ -1153,8 +1153,8 @@ test "changed uses query metadata across archetypes and supports unqueried compo
     const Outside = struct { n: u32 };
     const Missing = struct { n: u32 };
     const Tag = struct {};
-    const app = App(.{});
-    const world = try app.init(std.testing.allocator, testIo());
+    const app = App;
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     const gpa = world.memtator.world();
     for (0..2) |i| {
@@ -1163,7 +1163,7 @@ test "changed uses query metadata across archetypes and supports unqueried compo
         if (i == 1) try world.components.add(gpa, 3, ent, Tag{});
     }
     world.world_tick = 10;
-    const Row = struct { ent: Entity, meta: ArchType(u6).Meta, tag: Tag, has_tag: e.Has(Tag), missing: ?*Missing, optional: ?*Optional, value: *Value };
+    const Row = struct { ent: Entity, meta: ArchType(e.DefaultFlagInt).Meta, tag: Tag, has_tag: e.Has(Tag), missing: ?*Missing, optional: ?*Optional, value: *Value };
     const query = try app.Query(Row).fromWorld(world);
     var it = query.iter();
     var count: usize = 0;
@@ -1204,7 +1204,7 @@ test "scheduler compaction preserves dependencies and order across passes" {
             self.values.deinit(gpa);
         }
     };
-    const app = App(.{});
+    const app = App;
     const Sys = struct {
         fn first(log: app.ResMut(Log), alloc: app.Alloc) EcsError!void {
             try log.inner.values.append(alloc.gpa, 1);
@@ -1218,7 +1218,7 @@ test "scheduler compaction preserves dependencies and order across passes" {
     };
     inline for (.{ false, true }) |parallel| {
         inline for (.{ false, true }) |chain| {
-            const world = try app.init(std.testing.allocator, testIo());
+            const world = try app.init(std.testing.allocator, testIo(), null);
             defer world.deinit();
             try world.addResource(Log{});
             const Schedule = enum { update };
@@ -1243,14 +1243,14 @@ test "scheduler compaction preserves dependencies and order across passes" {
 
 test "command queue survives frame resets and drains commands appended during flush" {
     const Value = struct { n: u32 };
-    const app = App(.{});
+    const app = App;
     const Enqueue = struct {
         fn run(_: *anyopaque, world: *app) EcsError!void {
             const cmd = world.getCommands();
             _ = try cmd.spawn(.{Value{ .n = 42 }});
         }
     };
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     const cmd = world.getCommands();
     for (0..64) |_| _ = try cmd.spawn(.{Value{ .n = 1 }});
@@ -1274,7 +1274,7 @@ test "command queue survives frame resets and drains commands appended during fl
 
 test "system sets keep compatible members parallel and separate conflicts" {
     const Marker = struct {};
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const GameSet = enum { work };
     const Spawn = struct {
@@ -1286,7 +1286,7 @@ test "system sets keep compatible members parallel and separate conflicts" {
         }
     };
 
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     try world.addSystemWith(Schedule.update, .{ &Spawn.first, &Spawn.second }, .{ .sets = .{GameSet.work} });
     try world.systems.runPar(Schedule.update, world);
@@ -1305,7 +1305,7 @@ test "system sets keep compatible members parallel and separate conflicts" {
         }
     };
     const ConflictSchedule = enum { update };
-    const other = try app.init(std.testing.allocator, testIo());
+    const other = try app.init(std.testing.allocator, testIo(), null);
     defer other.deinit();
     try other.addResource(Counter{});
     try other.addSystemWith(ConflictSchedule.update, .{ &Work.write, &Work.read }, .{ .sets = .{GameSet.work} });
@@ -1324,7 +1324,7 @@ test "set chains order systems across empty sets, skipped systems and batches" {
             self.len += 1;
         }
     };
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const GameSet = enum { input, movement, empty, filtered, output };
     const Systems = struct {
@@ -1345,13 +1345,13 @@ test "set chains order systems across empty sets, skipped systems and batches" {
         }
     };
     const Conditions = struct {
-        fn never(_: *app, _: *e.ResourceRegistry(u6)) EcsError!bool {
+        fn never(_: *app, _: *e.ResourceRegistry(e.DefaultFlagInt)) EcsError!bool {
             return false;
         }
     };
 
     inline for (.{ false, true }) |parallel| {
-        const world = try app.init(std.testing.allocator, testIo());
+        const world = try app.init(std.testing.allocator, testIo(), null);
         defer world.deinit();
         try world.addResource(Trace{});
         try world.chainSets(Schedule.update, .{ GameSet.input, GameSet.movement, GameSet.empty, GameSet.filtered, GameSet.output });
@@ -1388,7 +1388,7 @@ test "set order leaves unrelated systems free and composes with system chains" {
             self.len += 1;
         }
     };
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const GameSet = enum { a, b };
     const Empty = struct {
@@ -1397,7 +1397,7 @@ test "set order leaves unrelated systems free and composes with system chains" {
         fn outside() EcsError!void {}
     };
 
-    const free_world = try app.init(std.testing.allocator, testIo());
+    const free_world = try app.init(std.testing.allocator, testIo(), null);
     defer free_world.deinit();
     try free_world.orderSets(Schedule.update, GameSet.a, .before, GameSet.b);
     try free_world.addSystemWith(Schedule.update, &Empty.a, .{ .sets = .{GameSet.a} });
@@ -1422,7 +1422,7 @@ test "set order leaves unrelated systems free and composes with system chains" {
         }
     };
     inline for (.{ false, true }) |parallel| {
-        const world = try app.init(std.testing.allocator, testIo());
+        const world = try app.init(std.testing.allocator, testIo(), null);
         defer world.deinit();
         try world.addResource(Trace{});
         try world.orderSets(Schedule.update, GameSet.b, .after, GameSet.a);
@@ -1449,7 +1449,7 @@ test "multiple set membership runs once and evaluates its condition once" {
         }
     };
     const EvalCount = struct { n: u32 = 0 };
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const FlowSet = enum { pre, post };
     const GroupSet = enum { a, b };
@@ -1466,14 +1466,14 @@ test "multiple set membership runs once and evaluates its condition once" {
         }
     };
     const Conditions = struct {
-        fn check(world: *app, _: *e.ResourceRegistry(u6)) EcsError!bool {
+        fn check(world: *app, _: *e.ResourceRegistry(e.DefaultFlagInt)) EcsError!bool {
             (try world.resource(EvalCount)).n += 1;
             return true;
         }
     };
 
     inline for (.{ false, true }) |parallel| {
-        const world = try app.init(std.testing.allocator, testIo());
+        const world = try app.init(std.testing.allocator, testIo(), null);
         defer world.deinit();
         try world.addResource(Trace{});
         try world.addResource(EvalCount{});
@@ -1500,7 +1500,7 @@ test "multiple set membership runs once and evaluates its condition once" {
 }
 
 test "invalid set configurations fail without partial registration" {
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const GameSet = enum { a, b, c };
     const Sys = struct {
@@ -1508,7 +1508,7 @@ test "invalid set configurations fail without partial registration" {
         fn two() EcsError!void {}
         fn valid() EcsError!void {}
     };
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
 
     try std.testing.expectError(
@@ -1576,7 +1576,7 @@ test "clearing schedules removes set metadata and permits reload" {
             self.len += 1;
         }
     };
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const GameSet = enum { a, b };
     const Systems = struct {
@@ -1587,7 +1587,7 @@ test "clearing schedules removes set metadata and permits reload" {
             trace.inner.push(2);
         }
     };
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     try world.addResource(Trace{});
 
@@ -1611,13 +1611,13 @@ test "clearing schedules removes set metadata and permits reload" {
 }
 
 test "empty and single set chains are no-ops and duplicate membership is ignored" {
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const GameSet = enum { a };
     const Sys = struct {
         fn run() EcsError!void {}
     };
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
 
     try world.chainSets(Schedule.update, .{});
@@ -1641,7 +1641,7 @@ test "same-signature systems keep locals and IDs attached across clear and reord
         }
     };
     const State = struct { value: u32 = 0 };
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const GameSet = enum { first_set, second_set };
     const Systems = struct {
@@ -1654,7 +1654,7 @@ test "same-signature systems keep locals and IDs attached across clear and reord
             trace.inner.push(local.inner.value);
         }
     };
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     try world.addResource(Trace{});
 
@@ -1687,7 +1687,7 @@ test "set order added after registration holds across repeated runs and conditio
         }
     };
     const Toggle = struct { enabled: bool = false };
-    const app = App(.{});
+    const app = App;
     const Schedule = enum { update };
     const GameSet = enum { a, b };
     const Systems = struct {
@@ -1699,11 +1699,11 @@ test "set order added after registration holds across repeated runs and conditio
         }
     };
     const Conditions = struct {
-        fn enabled(world: *app, _: *e.ResourceRegistry(u6)) EcsError!bool {
+        fn enabled(world: *app, _: *e.ResourceRegistry(e.DefaultFlagInt)) EcsError!bool {
             return (try world.resource(Toggle)).enabled;
         }
     };
-    const world = try app.init(std.testing.allocator, testIo());
+    const world = try app.init(std.testing.allocator, testIo(), null);
     defer world.deinit();
     try world.addResource(Trace{});
     try world.addResource(Toggle{});
@@ -1721,4 +1721,14 @@ test "set order added after registration holds across repeated runs and conditio
         const trace = try world.resource(Trace);
         try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, trace.values[0..trace.len]);
     }
+}
+
+test "App.init accepts optional max_frame_mem" {
+    const custom = try App.init(std.testing.allocator, testIo(), 4096);
+    defer custom.deinit();
+    try std.testing.expectEqual(@as(usize, 4096), custom.memtator.frame_sector.len);
+
+    const default_world = try App.init(std.testing.allocator, testIo(), null);
+    defer default_world.deinit();
+    try std.testing.expectEqual(e.default_max_frame_mem, default_world.memtator.frame_sector.len);
 }
