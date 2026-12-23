@@ -3,14 +3,13 @@ pub const ev = @import("events.zig");
 pub const st = @import("state.zig");
 pub const relationships = @import("relationships.zig");
 pub const entity_refs = @import("entity_refs.zig");
+pub const jobs = @import("jobs.zig");
 
 pub const MB: usize = 1024 * 1000;
 pub const GB: usize = MB * 1000;
 
 /// ECS configuration
 pub const AppDesc = struct {
-    /// how many cores ? (set it to 1 for web)
-    thread_count: comptime_int = 8,
     /// frame arena max size
     max_frame_mem: usize = 64 * MB,
     /// defines max components and resources bit sets u6 = 64 Components max
@@ -36,7 +35,6 @@ pub fn Knoedel(cfg: AppDesc) type {
         pub const Filter = ecs.Filter;
         pub const QueryF = App.QueryF;
         pub const Alloc = App.Alloc;
-        pub const Jobs = App.Jobs;
         pub const And = App.And;
         pub const Or = App.Or;
         pub const Chain = ecs.Chain;
@@ -70,5 +68,10 @@ pub fn Knoedel(cfg: AppDesc) type {
         pub const OnEnter = s.OnEnter;
         pub const OnExit = s.OnExit;
         pub const OnTransition = s.OnTransition;
+
+        // Jobs Extension
+        const j = jobs.JobsExtension(cfg);
+        pub const Jobs = jobs.Jobs;
+        pub const JobsPlugin = j.JobsPlugin;
     };
 }

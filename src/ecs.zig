@@ -2107,22 +2107,6 @@ pub fn App(comptime desc: AppDesc) type {
         }
 
         // --------------------------------------
-        // Jobs pool
-        // --------------------------------------
-        pub const Jobs = struct {
-            const Self = @This();
-            io: std.Io,
-
-            pub fn fromWorld(world: *World) EcsError!Self {
-                return .{ .io = world.io };
-            }
-
-            pub fn go(self: *const Self, group: *std.Io.Group, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) EcsError!void {
-                group.async(self.io, func, args);
-            }
-        };
-
-        // --------------------------------------
         // Allocation
         // --------------------------------------
         pub const Alloc = struct {

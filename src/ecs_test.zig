@@ -1,6 +1,10 @@
 const std = @import("std");
 const e = @import("ecs.zig");
 
+test {
+    _ = @import("jobs.zig");
+}
+
 const expect = std.testing.expect;
 const Entity = e.Entity;
 const ArchType = e.ArchType;

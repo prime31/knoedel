@@ -53,8 +53,7 @@ try app.orderSets(Schedule.update, GameSet.input, .before, GameSet.movement);
 
 ```zig
 pub const kn = @import("knoedel").Knoedel(.{
-    .thread_count = 8,
-    .max_frame_mem: usize = 128 * MB,
+    .max_frame_mem = 128 * MB,
 });
 
 const Schedule = enum{
@@ -376,23 +375,35 @@ pub fn read_event_system(
 
 ## Jobs system
 
-Job pool Arg does what it sounds like. A simple pool to further
-balance load on your available threads.
+`kn.Jobs` runs work that outlives one frame on the application's shared `std.Io` pool, with bounded concurrency (`kn.Jobs.Config.limit`), cooperative cancellation (`kn.Jobs.Cancel`), non-blocking per-handle polling (`poll`), and budgeted FIFO completion draining (`drain`).
 
 ```zig
-pub fn update_positions(
-    jobs: kn.Jobs,
-    query: kn.Query(struct { transform: *Transform, velocity: *const Velocity }),
-) !void{
-    var it = query.iter();
-    var group: std.Io.Group = .init;
-    while(it.next()) |row| try jobs.go(&group, update_position, .{row.transform, row.velocity});
-    group.await(jobs.io) catch |err| {
-        // Handle errors such as error.Canceled here
-    };
+const LoadChunk = struct {
+    pub fn run(self: *LoadChunk, cancel: *const kn.Jobs.Cancel) void {
+        if (cancel.isSet()) return;
+        _ = self;
+    }
+};
+
+// Install once with your schedule enum:
+try app.addPlugin(kn.JobsPlugin(.{
+    .init = Schedule.init,
+    .pump = Schedule.update,
+    .shutdown = Schedule.cleanup,
+}));
+
+// Submit from a system and drain finished jobs on the frame thread:
+pub fn poll_loads(jobs: kn.ResMut(kn.Jobs)) !void {
+    _ = jobs.inner.drain(1_500_000, {}, struct {
+        fn onDone(_: void, slot: *kn.Jobs.Slot) void {
+            if (slot.canceled()) return;
+            _ = slot.payload(LoadChunk);
+        }
+    }.onDone);
 }
-// (this is just an example, in a real app, you should batch work)
 ```
+
+For within-frame fork/join fan-out, use `alloc: kn.Alloc` (`alloc.io`) with `std.Io.Group`.
 
 ## Component Hooks
 
