@@ -75,6 +75,7 @@ pub const EcsError = error{
     SystemFailure,
     SystemConditionFailure,
     DuplicateSystemRegistration,
+    SystemDependencyCycle,
     ComponentNotFound,
     EntityNotFound,
     UnknownType,
@@ -84,6 +85,9 @@ pub const EcsError = error{
     ComponentListMismatch,
     TypeIsNotInQuery,
 } || std.mem.Allocator.Error || anyerror;
+
+/// Ordering between two system sets. `before` and `after` describe the same directed edge.
+pub const SetRelation = enum { before, after };
 
 pub const Entity = enum(u64) {
     placeholder,
@@ -284,6 +288,21 @@ pub fn App(comptime desc: AppDesc) type {
         /// accepts single function or tuple of functions.
         pub fn addSystemEx(self: *World, schedule: anytype, comptime run_fn: anytype, comptime condition_fn: SystemRegistry.ConditionFn) !void {
             try self.systems.add(self.memtator.world(), self, schedule, run_fn, condition_fn);
+        }
+
+        /// add a system with optional set membership and condition
+        pub fn addSystemWith(self: *World, schedule: anytype, comptime run_fn: anytype, comptime options: anytype) !void {
+            try self.systems.addWithOptions(self.memtator.world(), self, schedule, run_fn, options);
+        }
+
+        /// order two system sets within one schedule
+        pub fn orderSets(self: *World, schedule: anytype, comptime first: anytype, relation: SetRelation, comptime second: anytype) !void {
+            try self.systems.orderSets(self.memtator.world(), schedule, first, relation, second);
+        }
+
+        /// order adjacent system sets within one schedule
+        pub fn chainSets(self: *World, schedule: anytype, comptime sets: anytype) !void {
+            try self.systems.chainSets(self.memtator.world(), schedule, sets);
         }
 
         ///! get a resource
@@ -799,6 +818,8 @@ pub fn App(comptime desc: AppDesc) type {
             // --------------------------
             systems: std.AutoHashMapUnmanaged(SystemID, OpaqueSystem) = .empty,
             locals: std.AutoHashMapUnmanaged(SystemID, LocalRegistry(desc.FlagInt)) = .empty,
+            system_ids: std.AutoHashMapUnmanaged(usize, SystemID) = .empty,
+            signature_history: std.AutoHashMapUnmanaged(u32, SignatureHistory) = .empty,
             schedule_order: std.AutoHashMapUnmanaged(ScheduleID, Schedule) = .empty,
             // --------------------------
 
@@ -808,6 +829,8 @@ pub fn App(comptime desc: AppDesc) type {
             pub const SystemFn = *const fn (*anyopaque, *World, *LocalRegistry(desc.FlagInt), u32) EcsError!void;
             pub const SystemID = u32;
             const TypeID = u32;
+            const SystemIndex = u32;
+            const SetIndex = u32;
             const ScheduleID = struct {
                 type_id: TypeID,
                 value: u32,
@@ -832,12 +855,69 @@ pub fn App(comptime desc: AppDesc) type {
                 }
             };
 
+            const SetID = struct {
+                type_id: TypeID,
+                value: u32,
+
+                pub fn from(set_value: anytype) SetID {
+                    const T = @TypeOf(set_value);
+                    if (@typeInfo(T) != .@"enum") {
+                        @compileError("System sets must be enum values");
+                    }
+
+                    const backingInt = @backingInt(set_value);
+                    return .{
+                        .type_id = hashType(T),
+                        .value = switch (@typeInfo(@TypeOf(backingInt))) {
+                            .int => |info| if (info.signedness == .signed)
+                                @bitCast(@as(i32, backingInt))
+                            else
+                                @intCast(backingInt),
+                            else => unreachable,
+                        },
+                    };
+                }
+
+                fn eql(lhs: SetID, rhs: SetID) bool {
+                    return lhs.type_id == rhs.type_id and lhs.value == rhs.value;
+                }
+            };
+
+            const OrderEdge = struct {
+                before: SetID,
+                after: SetID,
+                before_debug: []const u8,
+                after_debug: []const u8,
+            };
+
+            const SetEntry = struct {
+                id: SetID,
+                debug: []const u8,
+                members: std.ArrayList(SystemIndex) = .empty,
+                successors: std.ArrayList(SetIndex) = .empty,
+            };
+
+            const ScheduledSystem = struct {
+                id: SystemID,
+                index: SystemIndex,
+                deps: ?std.ArrayList(SystemIndex) = null,
+                dependents: std.ArrayList(SystemIndex) = .empty,
+                sets: std.ArrayList(SetIndex) = .empty,
+            };
+
+            const SignatureHistory = struct {
+                first_address: usize,
+                first_id: SystemID,
+                multiple: bool = false,
+            };
+
             /// a system's mem representation
             pub const OpaqueSystem = struct {
                 access: Access(desc.FlagInt),
                 ptr: *anyopaque,
                 run: SystemRegistry.SystemFn,
                 condition: ?SystemRegistry.ConditionFn = null,
+                signature_hash: u32,
                 debug: []u8,
                 run_time_ns: i128 = 0,
                 batch_id: usize = 0,
@@ -845,10 +925,9 @@ pub fn App(comptime desc: AppDesc) type {
             };
 
             pub const Schedule = struct {
-                systems: std.ArrayList(struct {
-                    id: SystemID,
-                    deps: ?std.ArrayList(SystemID) = null,
-                }) = .empty,
+                systems: std.ArrayList(ScheduledSystem) = .empty,
+                sets: std.ArrayList(SetEntry) = .empty,
+                set_map: std.AutoHashMapUnmanaged(SetID, SetIndex) = .empty,
                 batch_count: usize = 0,
                 run_time_ns: i128 = 0,
             };
@@ -857,9 +936,9 @@ pub fn App(comptime desc: AppDesc) type {
                 return .{};
             }
 
-            /// hot-reload teardown: frees systems and schedule order, keeps `locals`.
-            /// Systems re-register under a stable name hash and must reattach
-            /// their locals (`OnEnter` observers, `kn.Local` state).
+            /// hot-reload teardown: frees systems and schedule order, keeps `locals` and
+            /// system identities so re-registered functions reattach their locals
+            /// (`OnEnter` observers, `kn.Local` state) and keep their switch IDs.
             pub fn clear(self: *Self, gpa: std.mem.Allocator) void {
                 var systemDebugIterator = self.systems.iterator();
                 while (systemDebugIterator.next()) |systemEntry| {
@@ -869,12 +948,21 @@ pub fn App(comptime desc: AppDesc) type {
                 self.systems = .empty;
                 var scheduleIterator = self.schedule_order.iterator();
                 while (scheduleIterator.next()) |scheduleEntry| {
-                    for (scheduleEntry.value_ptr.systems.items) |*scheduledSystemEntry| {
+                    const schedule = scheduleEntry.value_ptr;
+                    for (schedule.systems.items) |*scheduledSystemEntry| {
                         if (scheduledSystemEntry.deps) |*dependencyList| {
                             dependencyList.deinit(gpa);
                         }
+                        scheduledSystemEntry.dependents.deinit(gpa);
+                        scheduledSystemEntry.sets.deinit(gpa);
                     }
-                    scheduleEntry.value_ptr.systems.deinit(gpa);
+                    schedule.systems.deinit(gpa);
+                    for (schedule.sets.items) |*setEntry| {
+                        setEntry.members.deinit(gpa);
+                        setEntry.successors.deinit(gpa);
+                    }
+                    schedule.sets.deinit(gpa);
+                    schedule.set_map.deinit(gpa);
                 }
                 self.schedule_order.deinit(gpa);
                 self.schedule_order = .empty;
@@ -889,6 +977,10 @@ pub fn App(comptime desc: AppDesc) type {
                 }
                 self.locals.deinit(gpa);
                 self.locals = .empty;
+                self.system_ids.deinit(gpa);
+                self.system_ids = .empty;
+                self.signature_history.deinit(gpa);
+                self.signature_history = .empty;
             }
 
             pub fn getScheduleTime(self: *SystemRegistry, schedule: anytype) i128 {
@@ -950,6 +1042,708 @@ pub fn App(comptime desc: AppDesc) type {
                 return info;
             }
 
+            fn optionSetCount(comptime options: anytype) usize {
+                const T = @TypeOf(options);
+                const info = @typeInfo(T);
+                if (info != .@"struct") @compileError("system options must be a struct");
+                const struct_info = info.@"struct";
+                if (struct_info.is_tuple) {
+                    if (struct_info.field_names.len != 0) @compileError("system options must be a struct");
+                    return 0;
+                }
+                inline for (struct_info.field_names) |name| {
+                    if (!std.mem.eql(u8, name, "condition") and !std.mem.eql(u8, name, "sets")) {
+                        @compileError(cprint("unknown system option `{s}`", .{name}));
+                    }
+                }
+                if (@hasField(T, "sets")) {
+                    const sets_info = @typeInfo(@TypeOf(options.sets));
+                    if (sets_info != .@"struct") @compileError("`.sets` must be a tuple of enum values");
+                    const sets_struct = sets_info.@"struct";
+                    if (!sets_struct.is_tuple) @compileError("`.sets` must be a tuple of enum values");
+                    return sets_struct.field_names.len;
+                }
+                return 0;
+            }
+
+            fn optionCondition(comptime options: anytype) ?ConditionFn {
+                if (!@hasField(@TypeOf(options), "condition")) return null;
+                const value = options.condition;
+                const T = @TypeOf(value);
+                if (T == @TypeOf(null)) return null;
+                switch (@typeInfo(T)) {
+                    .optional => {
+                        if (value) |actual| {
+                            if (@TypeOf(actual) != ConditionFn) @compileError("`.condition` must be a system condition function");
+                            return actual;
+                        }
+                        return null;
+                    },
+                    .pointer => {
+                        if (T != ConditionFn) @compileError("`.condition` must be a system condition function");
+                        return value;
+                    },
+                    else => @compileError("`.condition` must be a system condition function or null"),
+                }
+            }
+
+            fn containsSetIndex(items: []const SetIndex, value: SetIndex) bool {
+                for (items) |item| {
+                    if (item == value) return true;
+                }
+                return false;
+            }
+
+            fn getOrCreateSet(
+                gpa: std.mem.Allocator,
+                schedule: *Schedule,
+                id: SetID,
+                debug: []const u8,
+            ) EcsError!SetIndex {
+                if (schedule.set_map.get(id)) |index| return index;
+                const index: SetIndex = @intCast(schedule.sets.items.len);
+                try schedule.sets.append(gpa, .{ .id = id, .debug = debug });
+                errdefer schedule.sets.items.len -= 1;
+                try schedule.set_map.put(gpa, id, index);
+                return index;
+            }
+
+            fn systemCount(comptime system: anytype) usize {
+                const info = @typeInfo(@TypeOf(system));
+                switch (info) {
+                    .@"struct" => |struct_info| {
+                        if (!struct_info.is_tuple) @compileError("system must be a function, tuple or Chain");
+                        return struct_info.field_names.len;
+                    },
+                    .type => {
+                        if (!@hasDecl(system, "_is_chain")) @compileError("system must be a function, tuple or Chain");
+                        const inner_info = @typeInfo(@TypeOf(system.inner));
+                        if (inner_info != .@"struct") @compileError("`Chain` expects a tuple");
+                        const inner_struct = inner_info.@"struct";
+                        if (!inner_struct.is_tuple) @compileError("`Chain` expects a tuple");
+                        comptime var count: usize = 0;
+                        inline for (system.inner) |field| {
+                            const field_info = @typeInfo(@TypeOf(field));
+                            if (field_info == .@"struct") {
+                                const field_struct = field_info.@"struct";
+                                if (field_struct.is_tuple) {
+                                    count += field_struct.field_names.len;
+                                    continue;
+                                }
+                            }
+                            count += 1;
+                        }
+                        return count;
+                    },
+                    else => return 1,
+                }
+            }
+
+            fn registerOne(
+                self: *Self,
+                gpa: std.mem.Allocator,
+                app: *App(desc),
+                schedule: *Schedule,
+                comptime func: anytype,
+                comptime condition_fn: ?ConditionFn,
+                comptime set_ids: anytype,
+                comptime set_debugs: anytype,
+                deps: []const SystemIndex,
+            ) EcsError!SystemIndex {
+                const id = try self.putSystem(gpa, app, func, condition_fn);
+                const system_index: SystemIndex = @intCast(schedule.systems.items.len);
+                schedule.systems.appendAssumeCapacity(.{ .id = id, .index = system_index });
+
+                if (deps.len > 0) {
+                    var dependency_list = try std.ArrayList(SystemIndex).initCapacity(gpa, deps.len);
+                    dependency_list.appendSliceAssumeCapacity(deps);
+                    schedule.systems.items[system_index].deps = dependency_list;
+                    for (deps) |dep_index| {
+                        try schedule.systems.items[dep_index].dependents.append(gpa, system_index);
+                    }
+                }
+
+                for (set_ids, 0..) |set_id, set_pos| {
+                    const set_index = try getOrCreateSet(gpa, schedule, set_id, set_debugs[set_pos]);
+                    if (!containsSetIndex(schedule.systems.items[system_index].sets.items, set_index)) {
+                        try schedule.systems.items[system_index].sets.append(gpa, set_index);
+                        try schedule.sets.items[set_index].members.append(gpa, system_index);
+                    }
+                }
+
+                return system_index;
+            }
+
+            fn rollbackAddedSystems(
+                self: *Self,
+                gpa: std.mem.Allocator,
+                schedule: *Schedule,
+                old_system_count: usize,
+                old_set_count: usize,
+            ) void {
+                for (schedule.systems.items[old_system_count..]) |*entry| {
+                    if (entry.deps) |*dependency_list| dependency_list.deinit(gpa);
+                    entry.dependents.deinit(gpa);
+                    entry.sets.deinit(gpa);
+                    if (self.systems.getPtr(entry.id)) |sys| {
+                        gpa.free(sys.debug);
+                        _ = self.systems.remove(entry.id);
+                    }
+                }
+                schedule.systems.items.len = old_system_count;
+
+                for (schedule.sets.items[0..old_set_count]) |*set_entry| {
+                    var keep: usize = 0;
+                    for (set_entry.members.items) |member| {
+                        if (member < old_system_count) {
+                            set_entry.members.items[keep] = member;
+                            keep += 1;
+                        }
+                    }
+                    set_entry.members.items.len = keep;
+                }
+                for (schedule.sets.items[old_set_count..]) |*set_entry| {
+                    _ = schedule.set_map.remove(set_entry.id);
+                    set_entry.members.deinit(gpa);
+                    set_entry.successors.deinit(gpa);
+                }
+                schedule.sets.items.len = old_set_count;
+            }
+
+            pub fn addWithOptions(
+                self: *Self,
+                gpa: std.mem.Allocator,
+                app: *App(desc),
+                schedule: anytype,
+                comptime system: anytype,
+                comptime options: anytype,
+            ) EcsError!void {
+                const set_count = comptime optionSetCount(options);
+                const config = comptime blk: {
+                    var set_ids: [set_count]SetID = undefined;
+                    var set_debugs: [set_count][]const u8 = undefined;
+                    if (@hasField(@TypeOf(options), "sets")) {
+                        for (options.sets, 0..) |set_value, i| {
+                            set_ids[i] = SetID.from(set_value);
+                            set_debugs[i] = @tagName(set_value);
+                        }
+                    }
+                    break :blk .{
+                        .condition = optionCondition(options),
+                        .set_ids = set_ids,
+                        .set_debugs = set_debugs,
+                    };
+                };
+                return self.addInternal(
+                    gpa,
+                    app,
+                    schedule,
+                    system,
+                    config.condition,
+                    config.set_ids,
+                    config.set_debugs,
+                );
+            }
+
+            fn addInternal(
+                self: *Self,
+                gpa: std.mem.Allocator,
+                app: *App(desc),
+                schedule: anytype,
+                comptime system: anytype,
+                comptime condition_fn: ?ConditionFn,
+                comptime set_ids: anytype,
+                comptime set_debugs: anytype,
+            ) EcsError!void {
+                const system_count = comptime systemCount(system);
+                const schedule_key = ScheduleID.from(schedule);
+                const schedule_result = try self.schedule_order.getOrPut(gpa, schedule_key);
+                const created_schedule = !schedule_result.found_existing;
+                if (created_schedule) schedule_result.value_ptr.* = .{};
+                const schedule_ptr = schedule_result.value_ptr;
+                const old_system_count = schedule_ptr.systems.items.len;
+                const old_set_count = schedule_ptr.sets.items.len;
+
+                errdefer {
+                    self.rollbackAddedSystems(gpa, schedule_ptr, old_system_count, old_set_count);
+                    if (created_schedule) {
+                        schedule_ptr.systems.deinit(gpa);
+                        schedule_ptr.sets.deinit(gpa);
+                        schedule_ptr.set_map.deinit(gpa);
+                        schedule_ptr.* = .{};
+                        _ = self.schedule_order.remove(schedule_key);
+                    }
+                }
+
+                try schedule_ptr.systems.ensureUnusedCapacity(gpa, system_count);
+                try schedule_ptr.sets.ensureUnusedCapacity(gpa, system_count * set_ids.len);
+                try schedule_ptr.set_map.ensureUnusedCapacity(gpa, @intCast(system_count * set_ids.len));
+                try self.systems.ensureUnusedCapacity(gpa, system_count);
+                try self.locals.ensureUnusedCapacity(gpa, system_count);
+                try self.system_ids.ensureUnusedCapacity(gpa, system_count);
+                try self.signature_history.ensureUnusedCapacity(gpa, system_count);
+
+                const info = @typeInfo(@TypeOf(system));
+                switch (info) {
+                    .@"struct" => |struct_info| {
+                        if (!struct_info.is_tuple) @compileError("system must be a function, tuple or Chain");
+                        inline for (system) |func| {
+                            _ = try self.registerOne(gpa, app, schedule_ptr, func, condition_fn, set_ids, set_debugs, &.{});
+                        }
+                    },
+                    .type => {
+                        if (!@hasDecl(system, "_is_chain")) @compileError("system must be a function, tuple or Chain");
+                        var accumulated: std.ArrayList(SystemIndex) = .empty;
+                        defer accumulated.deinit(gpa);
+                        var stage: std.ArrayList(SystemIndex) = .empty;
+                        defer stage.deinit(gpa);
+
+                        inline for (system.inner) |field| {
+                            const field_info = @typeInfo(@TypeOf(field));
+                            if (field_info == .@"struct" and field_info.@"struct".is_tuple) {
+                                const stage_deps = accumulated.items;
+                                stage.clearRetainingCapacity();
+                                inline for (field) |func| {
+                                    const index = try self.registerOne(gpa, app, schedule_ptr, func, condition_fn, set_ids, set_debugs, stage_deps);
+                                    try stage.append(gpa, index);
+                                }
+                                try accumulated.appendSlice(gpa, stage.items);
+                            } else {
+                                const index = try self.registerOne(gpa, app, schedule_ptr, field, condition_fn, set_ids, set_debugs, accumulated.items);
+                                try accumulated.append(gpa, index);
+                            }
+                        }
+                    },
+                    else => {
+                        _ = try self.registerOne(gpa, app, schedule_ptr, system, condition_fn, set_ids, set_debugs, &.{});
+                    },
+                }
+
+                try validateSchedule(schedule_ptr, gpa);
+                self.commitSystemIdentities(schedule_ptr, old_system_count);
+
+                for (schedule_ptr.systems.items[old_system_count..]) |entry| {
+                    if (!self.locals.contains(entry.id)) {
+                        self.locals.putAssumeCapacity(entry.id, .{});
+                    }
+                }
+            }
+
+            pub fn add(
+                self: *Self,
+                gpa: std.mem.Allocator,
+                app: *App(desc),
+                schedule: anytype,
+                comptime system: anytype,
+                comptime condition_fn: ?ConditionFn,
+            ) EcsError!void {
+                return self.addInternal(gpa, app, schedule, system, condition_fn, @as([0]SetID, .{}), @as([0][]const u8, .{}));
+            }
+
+            fn validateSchedule(schedule: *const Schedule, gpa: std.mem.Allocator) EcsError!void {
+                const system_count = schedule.systems.items.len;
+                const set_count = schedule.sets.items.len;
+                const node_count = system_count + 2 * set_count;
+                if (node_count == 0) return;
+
+                const pending = try gpa.alloc(usize, node_count);
+                defer gpa.free(pending);
+                @memset(pending, 0);
+                const slot_to_position = try gpa.alloc(usize, system_count);
+                defer gpa.free(slot_to_position);
+                for (schedule.systems.items, 0..) |entry, position| {
+                    slot_to_position[entry.index] = position;
+                }
+
+                for (schedule.systems.items) |entry| {
+                    var count: usize = entry.sets.items.len;
+                    if (entry.deps) |deps| count += deps.items.len;
+                    pending[entry.index] = count;
+                }
+                for (schedule.sets.items, 0..) |set_entry, set_index| {
+                    const start = system_count + 2 * set_index;
+                    pending[start] = 0;
+                    pending[start + 1] = 1 + set_entry.members.items.len;
+                }
+                for (schedule.sets.items) |set_entry| {
+                    for (set_entry.successors.items) |after| {
+                        pending[system_count + 2 * @as(usize, after)] += 1;
+                    }
+                }
+
+                var queue: std.ArrayList(usize) = .empty;
+                defer queue.deinit(gpa);
+                try queue.ensureTotalCapacity(gpa, node_count);
+                for (pending, 0..) |count, node| {
+                    if (count == 0) queue.appendAssumeCapacity(node);
+                }
+
+                var processed: usize = 0;
+                var head: usize = 0;
+                while (head < queue.items.len) : (head += 1) {
+                    const node = queue.items[head];
+                    processed += 1;
+                    if (node < system_count) {
+                        const entry = &schedule.systems.items[slot_to_position[node]];
+                        for (entry.dependents.items) |dependent| {
+                            decrementAndQueue(pending, &queue, dependent);
+                        }
+                        for (entry.sets.items) |set_index| {
+                            decrementAndQueue(pending, &queue, system_count + 2 * @as(usize, set_index) + 1);
+                        }
+                    } else {
+                        const virtual_index = node - system_count;
+                        const set_index = virtual_index / 2;
+                        if (virtual_index % 2 == 0) {
+                            for (schedule.sets.items[set_index].members.items) |member| {
+                                decrementAndQueue(pending, &queue, member);
+                            }
+                            decrementAndQueue(pending, &queue, node + 1);
+                        } else {
+                            for (schedule.sets.items[set_index].successors.items) |after| {
+                                decrementAndQueue(pending, &queue, system_count + 2 * @as(usize, after));
+                            }
+                        }
+                    }
+                }
+                if (processed != node_count) return EcsError.SystemDependencyCycle;
+            }
+
+            fn decrementAndQueue(pending: []usize, queue: *std.ArrayList(usize), node: usize) void {
+                assert(pending[node] > 0);
+                pending[node] -= 1;
+                if (pending[node] == 0) queue.appendAssumeCapacity(node);
+            }
+
+            fn applySetOrders(
+                self: *Self,
+                gpa: std.mem.Allocator,
+                schedule: anytype,
+                edges: []const OrderEdge,
+            ) EcsError!void {
+                if (edges.len == 0) return;
+                for (edges) |edge| {
+                    if (SetID.eql(edge.before, edge.after)) return EcsError.SystemDependencyCycle;
+                }
+
+                const schedule_key = ScheduleID.from(schedule);
+                const schedule_result = try self.schedule_order.getOrPut(gpa, schedule_key);
+                const created_schedule = !schedule_result.found_existing;
+                if (created_schedule) schedule_result.value_ptr.* = .{};
+                const schedule_ptr = schedule_result.value_ptr;
+                const old_set_count = schedule_ptr.sets.items.len;
+
+                var added_sources: std.ArrayList(SetIndex) = .empty;
+                defer added_sources.deinit(gpa);
+
+                errdefer {
+                    var i = added_sources.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        const source = added_sources.items[i];
+                        _ = schedule_ptr.sets.items[source].successors.pop();
+                    }
+                    for (schedule_ptr.sets.items[old_set_count..]) |*set_entry| {
+                        _ = schedule_ptr.set_map.remove(set_entry.id);
+                        set_entry.members.deinit(gpa);
+                        set_entry.successors.deinit(gpa);
+                    }
+                    schedule_ptr.sets.items.len = old_set_count;
+                    if (created_schedule) {
+                        schedule_ptr.systems.deinit(gpa);
+                        schedule_ptr.sets.deinit(gpa);
+                        schedule_ptr.set_map.deinit(gpa);
+                        schedule_ptr.* = .{};
+                        _ = self.schedule_order.remove(schedule_key);
+                    }
+                }
+
+                try added_sources.ensureTotalCapacity(gpa, edges.len);
+                for (edges) |edge| {
+                    const before = try getOrCreateSet(gpa, schedule_ptr, edge.before, edge.before_debug);
+                    const after = try getOrCreateSet(gpa, schedule_ptr, edge.after, edge.after_debug);
+                    if (containsSetIndex(schedule_ptr.sets.items[before].successors.items, after)) continue;
+                    try schedule_ptr.sets.items[before].successors.append(gpa, after);
+                    added_sources.appendAssumeCapacity(before);
+                }
+
+                try validateSchedule(schedule_ptr, gpa);
+            }
+
+            pub fn orderSets(
+                self: *Self,
+                gpa: std.mem.Allocator,
+                schedule: anytype,
+                comptime first: anytype,
+                relation: SetRelation,
+                comptime second: anytype,
+            ) EcsError!void {
+                const first_id = SetID.from(first);
+                const second_id = SetID.from(second);
+                const first_debug = comptime @tagName(first);
+                const second_debug = comptime @tagName(second);
+                const edge = if (relation == .before)
+                    OrderEdge{ .before = first_id, .after = second_id, .before_debug = first_debug, .after_debug = second_debug }
+                else
+                    OrderEdge{ .before = second_id, .after = first_id, .before_debug = second_debug, .after_debug = first_debug };
+                const edges = [_]OrderEdge{edge};
+                try self.applySetOrders(gpa, schedule, &edges);
+            }
+
+            pub fn chainSets(
+                self: *Self,
+                gpa: std.mem.Allocator,
+                schedule: anytype,
+                comptime sets: anytype,
+            ) EcsError!void {
+                const info = @typeInfo(@TypeOf(sets));
+                if (info != .@"struct") @compileError("`chainSets` expects a tuple of enum values");
+                const tuple_info = info.@"struct";
+                if (!tuple_info.is_tuple) @compileError("`chainSets` expects a tuple of enum values");
+                const count = tuple_info.field_names.len;
+                if (count == 0) return;
+                if (count == 1) {
+                    _ = SetID.from(sets[0]);
+                    return;
+                }
+                var edges: [count - 1]OrderEdge = undefined;
+                inline for (0..count - 1) |i| {
+                    const before = sets[i];
+                    const after = sets[i + 1];
+                    edges[i] = .{
+                        .before = SetID.from(before),
+                        .after = SetID.from(after),
+                        .before_debug = @tagName(before),
+                        .after_debug = @tagName(after),
+                    };
+                }
+                try self.applySetOrders(gpa, schedule, &edges);
+            }
+
+            const ExecutionGraph = struct {
+                const SelfGraph = @This();
+                schedule: *const Schedule,
+                active: []const bool,
+                done: []bool,
+                pending: []usize,
+                settled: []bool,
+                ready: std.ArrayList(usize) = .empty,
+                slot_to_position: []usize,
+                system_count: usize,
+                set_count: usize,
+
+                fn init(schedule: *const Schedule, active: []const bool, gpa: std.mem.Allocator) !SelfGraph {
+                    const system_count = schedule.systems.items.len;
+                    const set_count = schedule.sets.items.len;
+                    const virtual_count = 2 * set_count;
+
+                    const pending = try gpa.alloc(usize, system_count + virtual_count);
+                    errdefer gpa.free(pending);
+                    const done = try gpa.alloc(bool, system_count);
+                    errdefer gpa.free(done);
+                    const settled = try gpa.alloc(bool, virtual_count);
+                    errdefer gpa.free(settled);
+                    const slot_to_position = try gpa.alloc(usize, system_count);
+                    errdefer gpa.free(slot_to_position);
+                    @memset(pending, 0);
+                    @memset(done, false);
+                    @memset(settled, false);
+                    for (schedule.systems.items, 0..) |entry, position| {
+                        slot_to_position[entry.index] = position;
+                    }
+
+                    var ready: std.ArrayList(usize) = .empty;
+                    errdefer ready.deinit(gpa);
+                    try ready.ensureTotalCapacity(gpa, virtual_count);
+
+                    var graph = SelfGraph{
+                        .schedule = schedule,
+                        .active = active,
+                        .done = done,
+                        .pending = pending,
+                        .settled = settled,
+                        .ready = ready,
+                        .slot_to_position = slot_to_position,
+                        .system_count = system_count,
+                        .set_count = set_count,
+                    };
+
+                    for (schedule.systems.items) |entry| {
+                        const system_index = entry.index;
+                        if (!active[system_index]) continue;
+                        var count: usize = entry.sets.items.len;
+                        if (entry.deps) |deps| {
+                            for (deps.items) |dep| {
+                                if (active[dep]) count += 1;
+                            }
+                        }
+                        pending[system_index] = count;
+                    }
+
+                    for (schedule.sets.items, 0..) |set_entry, set_index| {
+                        var done_count: usize = 1;
+                        for (set_entry.members.items) |member| {
+                            if (active[member]) done_count += 1;
+                        }
+                        pending[graph.startNode(set_index)] = 0;
+                        pending[graph.doneNode(set_index)] = done_count;
+                    }
+
+                    for (schedule.sets.items) |set_entry| {
+                        for (set_entry.successors.items) |after| {
+                            pending[graph.startNode(after)] += 1;
+                        }
+                    }
+
+                    for (0..set_count) |set_index| {
+                        if (pending[graph.startNode(set_index)] == 0) {
+                            graph.ready.appendAssumeCapacity(2 * set_index);
+                        }
+                    }
+
+                    return graph;
+                }
+
+                fn deinit(self: *SelfGraph, gpa: std.mem.Allocator) void {
+                    gpa.free(self.pending);
+                    gpa.free(self.done);
+                    gpa.free(self.settled);
+                    gpa.free(self.slot_to_position);
+                    self.ready.deinit(gpa);
+                }
+
+                fn entryAt(self: *const SelfGraph, system_index: usize) *ScheduledSystem {
+                    return &self.schedule.systems.items[self.slot_to_position[system_index]];
+                }
+
+                fn startNode(self: *const SelfGraph, set_index: usize) usize {
+                    return self.system_count + 2 * set_index;
+                }
+
+                fn doneNode(self: *const SelfGraph, set_index: usize) usize {
+                    return self.startNode(set_index) + 1;
+                }
+
+                fn decrementSystem(self: *SelfGraph, system_index: usize) void {
+                    assert(self.active[system_index]);
+                    assert(self.pending[system_index] > 0);
+                    self.pending[system_index] -= 1;
+                }
+
+                fn decrementVirtual(self: *SelfGraph, virtual_index: usize) void {
+                    const node = self.system_count + virtual_index;
+                    assert(self.pending[node] > 0);
+                    self.pending[node] -= 1;
+                    if (self.pending[node] == 0 and !self.settled[virtual_index]) {
+                        self.ready.appendAssumeCapacity(virtual_index);
+                    }
+                }
+
+                fn propagateVirtuals(self: *SelfGraph) void {
+                    while (self.ready.items.len > 0) {
+                        const last = self.ready.items.len - 1;
+                        const virtual_index = self.ready.items[last];
+                        self.ready.items.len = last;
+                        if (self.settled[virtual_index]) continue;
+                        self.settled[virtual_index] = true;
+                        const set_index = virtual_index / 2;
+                        if (virtual_index % 2 == 0) {
+                            const set_entry = &self.schedule.sets.items[set_index];
+                            for (set_entry.members.items) |member| {
+                                if (self.active[member]) self.decrementSystem(member);
+                            }
+                            self.decrementVirtual(virtual_index + 1);
+                        } else {
+                            const set_entry = &self.schedule.sets.items[set_index];
+                            for (set_entry.successors.items) |after| {
+                                self.decrementVirtual(2 * @as(usize, after));
+                            }
+                        }
+                    }
+                }
+
+                fn completeSystem(self: *SelfGraph, system_index: usize) void {
+                    const entry = self.entryAt(system_index);
+                    for (entry.dependents.items) |dependent| {
+                        if (self.active[dependent]) self.decrementSystem(dependent);
+                    }
+                    for (entry.sets.items) |set_index| {
+                        self.decrementVirtual(2 * @as(usize, set_index) + 1);
+                    }
+                }
+            };
+
+            fn evaluateConditions(
+                self: *Self,
+                schedule: *const Schedule,
+                world: *World,
+                gpa: std.mem.Allocator,
+            ) EcsError![]bool {
+                const active = try gpa.alloc(bool, schedule.systems.items.len);
+                errdefer gpa.free(active);
+                for (schedule.systems.items) |entry| {
+                    const system_index = entry.index;
+                    const sys = self.systems.getPtr(entry.id) orelse {
+                        active[system_index] = false;
+                        continue;
+                    };
+                    const locals = self.locals.getPtr(entry.id) orelse {
+                        active[system_index] = false;
+                        continue;
+                    };
+                    if (sys.condition) |con| {
+                        active[system_index] = con(world, locals) catch return EcsError.SystemConditionFailure;
+                    } else {
+                        active[system_index] = true;
+                    }
+                }
+                return active;
+            }
+
+            fn isKnownSystemID(self: *const Self, id: SystemID) bool {
+                if (self.systems.contains(id)) return true;
+                var known_iter = self.system_ids.valueIterator();
+                while (known_iter.next()) |known| {
+                    if (known.* == id) return true;
+                }
+                return false;
+            }
+
+            fn deriveSystemID(self: *const Self, signature_hash: u32, address: usize) SystemID {
+                const address64: u64 = @intCast(address);
+                const folded: u32 = @truncate(address64 ^ (address64 >> 32));
+                var probe: u32 = 0;
+                while (true) : (probe += 1) {
+                    const candidate: SystemID = signature_hash +% folded +% probe *% 0x9e3779b1;
+                    if (candidate != signature_hash and !self.isKnownSystemID(candidate)) return candidate;
+                }
+            }
+
+            fn commitSystemIdentities(self: *Self, schedule: *Schedule, old_system_count: usize) void {
+                for (schedule.systems.items[old_system_count..]) |entry| {
+                    const sys = self.systems.getPtr(entry.id) orelse continue;
+                    const address = @intFromPtr(sys.ptr);
+                    if (self.system_ids.getPtr(address)) |known_id| {
+                        known_id.* = entry.id;
+                    } else {
+                        self.system_ids.putAssumeCapacity(address, entry.id);
+                    }
+
+                    if (self.signature_history.getPtr(sys.signature_hash)) |history| {
+                        if (entry.id == history.first_id) {
+                            history.first_address = address;
+                        } else if (address != history.first_address) {
+                            history.multiple = true;
+                        }
+                    } else {
+                        self.signature_history.putAssumeCapacity(sys.signature_hash, .{
+                            .first_address = address,
+                            .first_id = entry.id,
+                        });
+                    }
+                }
+            }
+
             fn putSystem(
                 self: *Self,
                 gpa: std.mem.Allocator,
@@ -959,15 +1753,40 @@ pub fn App(comptime desc: AppDesc) type {
             ) EcsError!SystemID {
                 const func = system;
                 const fn_name = comptime extractFnName(func);
-                const hash = comptime hashStr(@typeName(@TypeOf(system)));
-
-                if (self.systems.contains(hash)) {
-                    std.log.err("duplicate system `{s}`", .{fn_name});
-                    return EcsError.DuplicateSystemRegistration;
-                }
+                const signature_hash = comptime hashStr(@typeName(@TypeOf(system)));
 
                 if (@typeInfo(@TypeOf(func)) != .pointer) @compileError(cprint("system needs to be pointer in `{s}`", .{fn_name}));
                 if (@typeInfo(@typeInfo(@TypeOf(func)).pointer.child) != .@"fn") @compileError(cprint("system needs to be pointer `{s}`", .{fn_name}));
+
+                const func_ptr: *anyopaque = @constCast(func);
+                var system_iter = self.systems.valueIterator();
+                while (system_iter.next()) |existing| {
+                    if (existing.ptr == func_ptr) {
+                        std.log.err("duplicate system `{s}`", .{fn_name});
+                        return EcsError.DuplicateSystemRegistration;
+                    }
+                }
+
+                // A function keeps its identity across clear/reload. Unique signatures keep their stable signature
+                // hash; additional same-signature functions use a pointer-derived ID and probe past known IDs.
+                const address = @intFromPtr(func_ptr);
+                var hash: SystemID = undefined;
+                if (self.system_ids.get(address)) |known_id| {
+                    hash = known_id;
+                } else if (self.signature_history.get(signature_hash)) |history| {
+                    if (address == history.first_address) {
+                        hash = history.first_id;
+                    } else if (!history.multiple and !self.systems.contains(history.first_id)) {
+                        hash = history.first_id; // reloaded unique function at a new address
+                    } else {
+                        hash = self.deriveSystemID(signature_hash, address);
+                    }
+                } else {
+                    hash = if (!self.isKnownSystemID(signature_hash))
+                        signature_hash
+                    else
+                        self.deriveSystemID(signature_hash, address);
+                }
 
                 const fnType = @typeInfo(@TypeOf(func)).pointer.child;
                 const info = @typeInfo(fnType);
@@ -994,11 +1813,14 @@ pub fn App(comptime desc: AppDesc) type {
                     }
                 }
 
+                const debug = try gpa.dupe(u8, fn_name);
+                errdefer gpa.free(debug);
                 const op_system = OpaqueSystem{
-                    .ptr = @constCast(func),
+                    .ptr = func_ptr,
                     .access = access,
                     .condition = condition_fn,
-                    .debug = try gpa.dupe(u8, fn_name),
+                    .signature_hash = signature_hash,
+                    .debug = debug,
                     .last_run_tick = app.world_tick -% 0x7fffffff,
                     .run = (struct {
                         fn run(ptr: *anyopaque, world: *World, locals: *LocalRegistry(desc.FlagInt), last_run_tick: u32) EcsError!void {
@@ -1081,74 +1903,7 @@ pub fn App(comptime desc: AppDesc) type {
                 };
                 try self.systems.put(gpa, hash, op_system);
 
-                if (!self.locals.contains(hash)) {
-                    try self.locals.putNoClobber(gpa, hash, .{});
-                }
-
                 return hash;
-            }
-
-            pub fn add(
-                self: *Self,
-                gpa: std.mem.Allocator,
-                app: *App(desc),
-                schedule: anytype,
-                comptime system: anytype,
-                comptime condition_fn: ?ConditionFn,
-            ) EcsError!void {
-                const set = try self.schedule_order.getOrPut(gpa, ScheduleID.from(schedule));
-                if (!set.found_existing) set.value_ptr.* = .{};
-
-                const SystemType = @TypeOf(system);
-                const info = @typeInfo(SystemType);
-
-                switch (info) {
-                    .@"struct" => |_struct| {
-                        if (!_struct.is_tuple) @compileLog("system must be tuple");
-                        inline for (system) |func| {
-                            const id = try self.putSystem(gpa, app, func, condition_fn);
-                            try set.value_ptr.systems.append(gpa, .{ .id = id });
-                        }
-                    },
-                    .type => {
-                        if (@hasDecl(system, "_is_chain")) {
-                            var accumulatedDependencyIds: std.ArrayList(SystemID) = .empty;
-                            defer accumulatedDependencyIds.deinit(gpa);
-                            inline for (system.inner) |field| {
-                                const field_ty = @TypeOf(field);
-                                switch (@typeInfo(field_ty)) {
-                                    .@"struct" => |_struct| {
-                                        if (!_struct.is_tuple) @compileLog("only pointers and tuples allowed in chains");
-                                        var snapshotDependencyIds = try accumulatedDependencyIds.clone(gpa);
-                                        defer snapshotDependencyIds.deinit(gpa);
-                                        inline for (field) |func| {
-                                            const id = try self.putSystem(gpa, app, func, condition_fn);
-                                            try set.value_ptr.systems.append(gpa, .{
-                                                .id = id,
-                                                .deps = if (snapshotDependencyIds.items.len > 0) try snapshotDependencyIds.clone(gpa) else null,
-                                            });
-
-                                            try accumulatedDependencyIds.append(gpa, id);
-                                        }
-                                    },
-                                    else => {
-                                        const id = try self.putSystem(gpa, app, field, condition_fn);
-                                        try set.value_ptr.systems.append(gpa, .{
-                                            .id = id,
-                                            .deps = if (accumulatedDependencyIds.items.len > 0) try accumulatedDependencyIds.clone(gpa) else null,
-                                        });
-
-                                        try accumulatedDependencyIds.append(gpa, id);
-                                    },
-                                }
-                            }
-                        }
-                    },
-                    else => {
-                        const id = try self.putSystem(gpa, app, system, condition_fn);
-                        try set.value_ptr.systems.append(gpa, .{ .id = id });
-                    },
-                }
             }
 
             fn genArgType(comptime maybe_types: []const ?type) type {
@@ -1159,72 +1914,38 @@ pub fn App(comptime desc: AppDesc) type {
 
             pub fn run(self: *Self, schedule: anytype, world: *World) !void {
                 if (@typeInfo(@TypeOf(schedule)) != .@"enum") @compileError("schedule needs to be of type enum");
-
                 const set = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return;
-
                 const gpa = world.memtator.frame();
-                var scheduled_systems = try std.ArrayList(SystemID).initCapacity(gpa, 32);
-                var active_systems = std.AutoHashMap(SystemID, void).init(gpa);
-                var dep_graph = std.AutoHashMap(SystemID, std.ArrayList(SystemID)).init(gpa);
-                var dep_counter = std.AutoHashMap(SystemID, usize).init(gpa);
+                const active = try self.evaluateConditions(set, world, gpa);
+                defer gpa.free(active);
+                var graph = try ExecutionGraph.init(set, active, gpa);
+                defer graph.deinit(gpa);
 
                 const start = std.Io.Clock.Timestamp.now(world.io, .awake);
+                graph.propagateVirtuals();
 
-                for (set.systems.items) |entry| {
-                    const sys = self.systems.getPtr(entry.id).?;
-                    const locals = self.locals.getPtr(entry.id).?;
-
-                    if (sys.condition) |con| {
-                        const should_run = con(world, locals) catch {
-                            return EcsError.SystemConditionFailure;
-                        };
-
-                        if (!should_run) continue;
-                    }
-                    try scheduled_systems.append(gpa, entry.id);
-                    try active_systems.put(entry.id, {});
+                var remaining: usize = 0;
+                for (active) |is_active| {
+                    if (is_active) remaining += 1;
                 }
 
-                for (set.systems.items) |entry| {
-                    if (!active_systems.contains(entry.id)) continue;
-                    if (entry.deps) |deps| {
-                        var active_dep_count: usize = 0;
-                        for (deps.items) |dep_id| {
-                            if (!active_systems.contains(dep_id)) continue;
-                            active_dep_count += 1;
-                            const res = try dep_graph.getOrPut(dep_id);
-                            if (!res.found_existing) res.value_ptr.* = .empty;
-                            try res.value_ptr.append(gpa, entry.id);
-                        }
-                        if (active_dep_count > 0) try dep_counter.put(entry.id, active_dep_count);
-                    }
-                }
-
-                while (scheduled_systems.items.len > 0) {
-                    var remaining: usize = 0;
-                    for (scheduled_systems.items) |id| {
-                        if (dep_counter.get(id)) |count| if (count > 0) {
-                            scheduled_systems.items[remaining] = id;
-                            remaining += 1;
-                            continue;
-                        };
-
-                        const sys = self.systems.getPtr(id).?;
-                        const locals = self.locals.getPtr(id).?;
+                while (remaining > 0) {
+                    var progress = false;
+                    for (set.systems.items) |entry| {
+                        const system_index = entry.index;
+                        if (!active[system_index] or graph.done[system_index] or graph.pending[system_index] != 0) continue;
+                        const sys = self.systems.getPtr(entry.id).?;
+                        const locals = self.locals.getPtr(entry.id).?;
 
                         executeSystem(sys, locals, world, 0);
                         world.world_tick +%= 1;
-
-                        if (dep_graph.getPtr(id)) |deps| {
-                            for (deps.items) |dep_id| {
-                                //reduce dep counter
-                                if (dep_counter.getPtr(dep_id)) |count| count.* = count.* - 1;
-                            }
-                        }
+                        graph.done[system_index] = true;
+                        remaining -= 1;
+                        progress = true;
+                        graph.completeSystem(system_index);
+                        graph.propagateVirtuals();
                     }
-
-                    if (remaining == scheduled_systems.items.len) return EcsError.SystemFailure;
-                    scheduled_systems.items.len = remaining;
+                    if (!progress) return EcsError.SystemFailure;
                 }
 
                 const total: i128 = start.untilNow(world.io).raw.toNanoseconds();
@@ -1233,94 +1954,59 @@ pub fn App(comptime desc: AppDesc) type {
             }
 
             pub fn runPar(self: *Self, schedule: anytype, world: *World) !void {
+                if (@typeInfo(@TypeOf(schedule)) != .@"enum") @compileError("schedule needs to be of type enum");
                 const set = self.schedule_order.getPtr(ScheduleID.from(schedule)) orelse return;
                 const start = std.Io.Clock.Timestamp.now(world.io, .awake);
                 const gpa = world.memtator.frame();
-                // Optimized queue entry with dependency tracking
-                const QueueEntry = struct {
-                    id: SystemID,
-                    access: Access(desc.FlagInt),
-                };
+                const active = try self.evaluateConditions(set, world, gpa);
+                defer gpa.free(active);
+                var graph = try ExecutionGraph.init(set, active, gpa);
+                defer graph.deinit(gpa);
+                graph.propagateVirtuals();
 
-                // Multi-container architecture for efficient scheduling
-                var scheduled_systems = try std.ArrayList(QueueEntry).initCapacity(gpa, 32);
-                var batches = try std.ArrayList(std.ArrayList(SystemID)).initCapacity(gpa, 32);
-                var active_systems = std.AutoHashMap(SystemID, void).init(gpa);
-                var dep_graph = std.AutoHashMap(SystemID, std.ArrayList(SystemID)).init(gpa);
-                var dep_counter = std.AutoHashMap(SystemID, usize).init(gpa);
-
-                // prep running system
-                for (set.systems.items) |entry| {
-                    const sys = self.systems.getPtr(entry.id) orelse continue;
-                    const locals = self.locals.getPtr(entry.id) orelse continue;
-
-                    if (sys.condition) |con| {
-                        const should_run = con(world, locals) catch {
-                            return EcsError.SystemConditionFailure;
-                        };
-
-                        if (!should_run) continue;
-                    }
-
-                    try scheduled_systems.append(gpa, .{
-                        .id = entry.id,
-                        .access = sys.access,
-                    });
-                    try active_systems.put(entry.id, {});
+                var remaining: usize = 0;
+                for (active) |is_active| {
+                    if (is_active) remaining += 1;
                 }
 
-                for (set.systems.items) |entry| {
-                    if (!active_systems.contains(entry.id)) continue;
-                    if (entry.deps) |deps| {
-                        var active_dep_count: usize = 0;
-                        for (deps.items) |dep_id| {
-                            if (!active_systems.contains(dep_id)) continue;
-                            active_dep_count += 1;
-                            const res = try dep_graph.getOrPut(dep_id);
-                            if (!res.found_existing) res.value_ptr.* = .empty;
-                            try res.value_ptr.append(gpa, entry.id);
-                        }
-                        if (active_dep_count > 0) try dep_counter.put(entry.id, active_dep_count);
-                    }
+                var batches = try std.ArrayList(std.ArrayList(usize)).initCapacity(gpa, 32);
+                defer {
+                    for (batches.items) |*batch| batch.deinit(gpa);
+                    batches.deinit(gpa);
                 }
 
-                // prep batches
-                while (scheduled_systems.items.len > 0) {
-                    var batch: std.ArrayList(SystemID) = .empty;
+                while (remaining > 0) {
+                    var batch: std.ArrayList(usize) = .empty;
                     var access = Access(desc.FlagInt){};
 
-                    var remaining: usize = 0;
-                    for (scheduled_systems.items) |en| {
-                        if ((dep_counter.get(en.id) orelse 0) > 0 or !access.isCompatible(&en.access)) {
-                            scheduled_systems.items[remaining] = en;
-                            remaining += 1;
-                            continue;
-                        }
+                    for (set.systems.items) |entry| {
+                        const system_index = entry.index;
+                        if (!active[system_index] or graph.done[system_index] or graph.pending[system_index] != 0) continue;
+                        const sys = self.systems.getPtr(entry.id).?;
+                        if (!access.isCompatible(&sys.access)) continue;
 
-                        try batch.append(gpa, en.id);
-                        access.merge(&en.access);
+                        try batch.append(gpa, system_index);
+                        access.merge(&sys.access);
+                        graph.done[system_index] = true;
+                        remaining -= 1;
                     }
 
                     if (batch.items.len == 0) return EcsError.SystemFailure;
 
-                    for (batch.items) |id| {
-                        if (dep_graph.getPtr(id)) |deps| {
-                            for (deps.items) |dep_id| {
-                                if (dep_counter.getPtr(dep_id)) |count| count.* = count.* -| 1;
-                            }
-                        }
-                    }
-
-                    scheduled_systems.items.len = remaining;
-
-                    try batches.append(gpa, batch);
+                    for (batch.items) |system_index| graph.completeSystem(system_index);
+                    graph.propagateVirtuals();
+                    batches.append(gpa, batch) catch |err| {
+                        batch.deinit(gpa);
+                        return err;
+                    };
                 }
 
                 for (batches.items, 0..) |batch, i| {
                     var group: std.Io.Group = .init;
-                    for (batch.items) |id| {
-                        const sys = self.systems.getPtr(id).?;
-                        const locals = self.locals.getPtr(id).?;
+                    for (batch.items) |system_index| {
+                        const entry = graph.entryAt(system_index).*;
+                        const sys = self.systems.getPtr(entry.id).?;
+                        const locals = self.locals.getPtr(entry.id).?;
                         std.Io.Group.async(&group, world.io, executeSystem, .{ sys, locals, world, i });
                     }
                     try group.await(world.io);

@@ -25,6 +25,30 @@ Heavily inspired by the rust ECS `Bevy`.
 Every System is a function, composed of arguments that implement a `fromWorld` function and mark what they need as mutable and immutable via an `addAccess` function.
 The scheduler will then sort all your systems by access and run in parallel what does not collide (per schedule).
 
+## System sets
+
+System registration adds executable systems to a schedule. Set membership assigns those systems to named groups, and
+set ordering adds dependencies between the groups. Sets are scheduling metadata only: members of one set can still run
+in parallel when their component and resource access is compatible.
+
+Set labels are compile-time enum values. Different enum types are distinct sets, and a system can join several sets.
+Ordering is configured per schedule. A chain orders adjacent sets and does not order systems inside a set.
+
+```zig
+const GameSet = enum { input, movement };
+
+try app.addSystemWith(Schedule.update, .{ &read_input, &read_gamepad }, .{
+    .sets = .{GameSet.input},
+});
+try app.addSystemWith(Schedule.update, &move_player, .{
+    .sets = .{GameSet.movement},
+});
+try app.orderSets(Schedule.update, GameSet.input, .before, GameSet.movement);
+```
+
+`addSystemWith` also accepts `.condition = &my_condition`. `chainSets` orders a tuple of sets, and `orderSets` accepts
+`.before` or `.after`. A conflicting cycle returns `error.SystemDependencyCycle` when the system or order is registered.
+
 ## How to run
 
 ```zig

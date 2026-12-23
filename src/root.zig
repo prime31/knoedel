@@ -40,6 +40,7 @@ pub fn Knoedel(cfg: AppDesc) type {
         pub const And = App.And;
         pub const Or = App.Or;
         pub const Chain = ecs.Chain;
+        pub const SetRelation = ecs.SetRelation;
         pub const Commands = App.Commands;
         pub const CommandFn = App.CommandFn;
         pub const CompFlag = ecs.HeapFlagSet(cfg.FlagInt).Flag;

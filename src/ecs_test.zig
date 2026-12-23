@@ -1267,3 +1267,454 @@ test "command queue survives frame resets and drains commands appended during fl
         try std.testing.expectEqual(@as(u32, 9), world.components.getSingle(ent, Value).?.n);
     }
 }
+
+test "system sets keep compatible members parallel and separate conflicts" {
+    const Marker = struct {};
+    const app = App(.{});
+    const Schedule = enum { update };
+    const GameSet = enum { work };
+    const Spawn = struct {
+        fn first(cmd: app.Commands) EcsError!void {
+            _ = try cmd.spawn(.{Marker{}});
+        }
+        fn second(cmd: app.Commands) EcsError!void {
+            _ = try cmd.spawn(.{Marker{}});
+        }
+    };
+
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    try world.addSystemWith(Schedule.update, .{ &Spawn.first, &Spawn.second }, .{ .sets = .{GameSet.work} });
+    try world.systems.runPar(Schedule.update, world);
+    const schedule = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    try std.testing.expectEqual(@as(usize, 1), schedule.batch_count);
+    world.flushCommands();
+    try std.testing.expectEqual(@as(usize, 2), world.entityCount());
+
+    const Counter = struct { n: u32 = 0 };
+    const Work = struct {
+        fn write(value: app.ResMut(Counter)) EcsError!void {
+            value.inner.n += 1;
+        }
+        fn read(value: app.Res(Counter)) EcsError!void {
+            _ = value.inner.n;
+        }
+    };
+    const ConflictSchedule = enum { update };
+    const other = try app.init(std.testing.allocator, testIo());
+    defer other.deinit();
+    try other.addResource(Counter{});
+    try other.addSystemWith(ConflictSchedule.update, .{ &Work.write, &Work.read }, .{ .sets = .{GameSet.work} });
+    try other.systems.runPar(ConflictSchedule.update, other);
+    const conflict = other.systems.schedule_order.getPtr(.from(ConflictSchedule.update)).?;
+    try std.testing.expectEqual(@as(usize, 2), conflict.batch_count);
+    try std.testing.expectEqual(@as(u32, 1), (try other.resource(Counter)).n);
+}
+
+test "set chains order systems across empty sets, skipped systems and batches" {
+    const Trace = struct {
+        values: [8]u8 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), value: u8) void {
+            self.values[self.len] = value;
+            self.len += 1;
+        }
+    };
+    const app = App(.{});
+    const Schedule = enum { update };
+    const GameSet = enum { input, movement, empty, filtered, output };
+    const Systems = struct {
+        fn inputA(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(1);
+        }
+        fn inputB(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(2);
+        }
+        fn movement(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(3);
+        }
+        fn filtered(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(9);
+        }
+        fn output(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(4);
+        }
+    };
+    const Conditions = struct {
+        fn never(_: *app, _: *e.ResourceRegistry(u6)) EcsError!bool {
+            return false;
+        }
+    };
+
+    inline for (.{ false, true }) |parallel| {
+        const world = try app.init(std.testing.allocator, testIo());
+        defer world.deinit();
+        try world.addResource(Trace{});
+        try world.chainSets(Schedule.update, .{ GameSet.input, GameSet.movement, GameSet.empty, GameSet.filtered, GameSet.output });
+        try world.addSystemWith(Schedule.update, .{ &Systems.inputA, &Systems.inputB }, .{ .sets = .{GameSet.input} });
+        try world.addSystemWith(Schedule.update, &Systems.movement, .{ .sets = .{GameSet.movement} });
+        try world.addSystemWith(Schedule.update, &Systems.filtered, .{ .sets = .{GameSet.filtered}, .condition = &Conditions.never });
+        try world.addSystemWith(Schedule.update, &Systems.output, .{ .sets = .{GameSet.output} });
+
+        if (parallel) {
+            try world.systems.runPar(Schedule.update, world);
+        } else {
+            try world.systems.run(Schedule.update, world);
+        }
+
+        const trace = try world.resource(Trace);
+        try std.testing.expectEqual(@as(usize, 4), trace.len);
+        const first = trace.values[0];
+        const second = trace.values[1];
+        try expect((first == 1 and second == 2) or (first == 2 and second == 1));
+        try expect(trace.values[2] == 3 and trace.values[3] == 4);
+        if (parallel) {
+            const schedule = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+            try std.testing.expectEqual(@as(usize, 4), schedule.batch_count);
+        }
+    }
+}
+
+test "set order leaves unrelated systems free and composes with system chains" {
+    const Trace = struct {
+        values: [8]u8 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), value: u8) void {
+            self.values[self.len] = value;
+            self.len += 1;
+        }
+    };
+    const app = App(.{});
+    const Schedule = enum { update };
+    const GameSet = enum { a, b };
+    const Empty = struct {
+        fn a() EcsError!void {}
+        fn b() EcsError!void {}
+        fn outside() EcsError!void {}
+    };
+
+    const free_world = try app.init(std.testing.allocator, testIo());
+    defer free_world.deinit();
+    try free_world.orderSets(Schedule.update, GameSet.a, .before, GameSet.b);
+    try free_world.addSystemWith(Schedule.update, &Empty.a, .{ .sets = .{GameSet.a} });
+    try free_world.addSystemWith(Schedule.update, &Empty.b, .{ .sets = .{GameSet.b} });
+    try free_world.addSystem(Schedule.update, &Empty.outside);
+    try free_world.systems.runPar(Schedule.update, free_world);
+    const schedule = free_world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    try std.testing.expectEqual(@as(usize, 2), schedule.batch_count);
+    try std.testing.expectEqual(@as(usize, 0), free_world.systems.systems.get(schedule.systems.items[0].id).?.batch_id);
+    try std.testing.expectEqual(@as(usize, 1), free_world.systems.systems.get(schedule.systems.items[1].id).?.batch_id);
+    try std.testing.expectEqual(@as(usize, 0), free_world.systems.systems.get(schedule.systems.items[2].id).?.batch_id);
+
+    const Chained = struct {
+        fn first(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(1);
+        }
+        fn second(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(2);
+        }
+        fn due(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(3);
+        }
+    };
+    inline for (.{ false, true }) |parallel| {
+        const world = try app.init(std.testing.allocator, testIo());
+        defer world.deinit();
+        try world.addResource(Trace{});
+        try world.orderSets(Schedule.update, GameSet.b, .after, GameSet.a);
+        try world.addSystemWith(Schedule.update, e.Chain(.{ &Chained.first, &Chained.second }), .{ .sets = .{GameSet.a} });
+        try world.addSystemWith(Schedule.update, &Chained.due, .{ .sets = .{GameSet.b} });
+
+        if (parallel) {
+            try world.systems.runPar(Schedule.update, world);
+        } else {
+            try world.systems.run(Schedule.update, world);
+        }
+        const trace = try world.resource(Trace);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, trace.values[0..trace.len]);
+    }
+}
+
+test "multiple set membership runs once and evaluates its condition once" {
+    const Trace = struct {
+        values: [8]u8 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), value: u8) void {
+            self.values[self.len] = value;
+            self.len += 1;
+        }
+    };
+    const EvalCount = struct { n: u32 = 0 };
+    const app = App(.{});
+    const Schedule = enum { update };
+    const FlowSet = enum { pre, post };
+    const GroupSet = enum { a, b };
+    const TagSet = enum { shared };
+    const Systems = struct {
+        fn pre(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(1);
+        }
+        fn shared(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(2);
+        }
+        fn post(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(3);
+        }
+    };
+    const Conditions = struct {
+        fn check(world: *app, _: *e.ResourceRegistry(u6)) EcsError!bool {
+            (try world.resource(EvalCount)).n += 1;
+            return true;
+        }
+    };
+
+    inline for (.{ false, true }) |parallel| {
+        const world = try app.init(std.testing.allocator, testIo());
+        defer world.deinit();
+        try world.addResource(Trace{});
+        try world.addResource(EvalCount{});
+        try world.orderSets(Schedule.update, FlowSet.pre, .before, GroupSet.a);
+        try world.orderSets(Schedule.update, FlowSet.pre, .before, GroupSet.b);
+        try world.orderSets(Schedule.update, GroupSet.a, .before, FlowSet.post);
+        try world.orderSets(Schedule.update, GroupSet.b, .before, FlowSet.post);
+        try world.addSystemWith(Schedule.update, &Systems.pre, .{ .sets = .{FlowSet.pre} });
+        try world.addSystemWith(Schedule.update, &Systems.shared, .{
+            .sets = .{ GroupSet.a, GroupSet.b, TagSet.shared },
+            .condition = &Conditions.check,
+        });
+        try world.addSystemWith(Schedule.update, &Systems.post, .{ .sets = .{FlowSet.post} });
+
+        if (parallel) {
+            try world.systems.runPar(Schedule.update, world);
+        } else {
+            try world.systems.run(Schedule.update, world);
+        }
+        const trace = try world.resource(Trace);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, trace.values[0..trace.len]);
+        try std.testing.expectEqual(@as(u32, 1), (try world.resource(EvalCount)).n);
+    }
+}
+
+test "invalid set configurations fail without partial registration" {
+    const app = App(.{});
+    const Schedule = enum { update };
+    const GameSet = enum { a, b, c };
+    const Sys = struct {
+        fn one() EcsError!void {}
+        fn two() EcsError!void {}
+        fn valid() EcsError!void {}
+    };
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+
+    try std.testing.expectError(
+        EcsError.SystemDependencyCycle,
+        world.orderSets(Schedule.update, GameSet.a, .before, GameSet.a),
+    );
+    try expect(world.systems.schedule_order.getPtr(.from(Schedule.update)) == null);
+
+    try world.orderSets(Schedule.update, GameSet.a, .before, GameSet.b);
+    try world.orderSets(Schedule.update, GameSet.a, .before, GameSet.b);
+    {
+        const schedule = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+        try std.testing.expectEqual(@as(usize, 2), schedule.sets.items.len);
+        for (schedule.sets.items) |set_entry| {
+            if (std.mem.eql(u8, set_entry.debug, "a")) {
+                try std.testing.expectEqual(@as(usize, 1), set_entry.successors.items.len);
+            }
+        }
+    }
+
+    try std.testing.expectError(
+        EcsError.SystemDependencyCycle,
+        world.orderSets(Schedule.update, GameSet.b, .before, GameSet.a),
+    );
+    try std.testing.expectError(
+        EcsError.SystemDependencyCycle,
+        world.chainSets(Schedule.update, .{ GameSet.b, GameSet.c, GameSet.a }),
+    );
+    {
+        const schedule = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+        try std.testing.expectEqual(@as(usize, 2), schedule.sets.items.len);
+        for (schedule.sets.items) |set_entry| {
+            if (std.mem.eql(u8, set_entry.debug, "a")) {
+                try std.testing.expectEqual(@as(usize, 1), set_entry.successors.items.len);
+            }
+            if (std.mem.eql(u8, set_entry.debug, "b")) {
+                try std.testing.expectEqual(@as(usize, 0), set_entry.successors.items.len);
+            }
+        }
+    }
+
+    try std.testing.expectError(
+        EcsError.SystemDependencyCycle,
+        world.addSystemWith(Schedule.update, e.Chain(.{ &Sys.one, &Sys.two }), .{ .sets = .{ GameSet.a, GameSet.b } }),
+    );
+    try std.testing.expectEqual(@as(usize, 0), world.systems.systems.count());
+    {
+        const schedule = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+        try std.testing.expectEqual(@as(usize, 0), schedule.systems.items.len);
+        try std.testing.expectEqual(@as(usize, 2), schedule.sets.items.len);
+    }
+
+    try world.addSystemWith(Schedule.update, &Sys.valid, .{ .sets = .{GameSet.a} });
+    try world.systems.runPar(Schedule.update, world);
+    const schedule = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    try std.testing.expectEqual(@as(usize, 1), schedule.systems.items.len);
+}
+
+test "clearing schedules removes set metadata and permits reload" {
+    const Trace = struct {
+        values: [8]u8 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), value: u8) void {
+            self.values[self.len] = value;
+            self.len += 1;
+        }
+    };
+    const app = App(.{});
+    const Schedule = enum { update };
+    const GameSet = enum { a, b };
+    const Systems = struct {
+        fn first(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(1);
+        }
+        fn second(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(2);
+        }
+    };
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    try world.addResource(Trace{});
+
+    try world.orderSets(Schedule.update, GameSet.a, .before, GameSet.b);
+    try world.addSystemWith(Schedule.update, &Systems.first, .{ .sets = .{GameSet.a} });
+    try world.addSystemWith(Schedule.update, &Systems.second, .{ .sets = .{GameSet.b} });
+    try world.systems.runPar(Schedule.update, world);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, (try world.resource(Trace)).values[0..2]);
+
+    world.systems.clear(world.memtator.world());
+    try std.testing.expectEqual(@as(usize, 0), world.systems.systems.count());
+    try std.testing.expectEqual(@as(usize, 0), world.systems.schedule_order.count());
+
+    (try world.resource(Trace)).len = 0;
+    try world.orderSets(Schedule.update, GameSet.a, .before, GameSet.b);
+    try world.addSystemWith(Schedule.update, &Systems.first, .{ .sets = .{GameSet.a} });
+    try world.addSystemWith(Schedule.update, &Systems.second, .{ .sets = .{GameSet.b} });
+    try world.systems.runPar(Schedule.update, world);
+    const trace = try world.resource(Trace);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, trace.values[0..trace.len]);
+}
+
+test "empty and single set chains are no-ops and duplicate membership is ignored" {
+    const app = App(.{});
+    const Schedule = enum { update };
+    const GameSet = enum { a };
+    const Sys = struct {
+        fn run() EcsError!void {}
+    };
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+
+    try world.chainSets(Schedule.update, .{});
+    try world.chainSets(Schedule.update, .{GameSet.a});
+    try std.testing.expectEqual(@as(usize, 0), world.systems.schedule_order.count());
+
+    try world.addSystemWith(Schedule.update, &Sys.run, .{ .sets = .{ GameSet.a, GameSet.a } });
+    const schedule = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    try std.testing.expectEqual(@as(usize, 1), schedule.sets.items.len);
+    try std.testing.expectEqual(@as(usize, 1), schedule.sets.items[0].members.items.len);
+    try world.systems.run(Schedule.update, world);
+}
+
+test "same-signature systems keep locals and IDs attached across clear and reorder" {
+    const Trace = struct {
+        values: [8]u32 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), value: u32) void {
+            self.values[self.len] = value;
+            self.len += 1;
+        }
+    };
+    const State = struct { value: u32 = 0 };
+    const app = App(.{});
+    const Schedule = enum { update };
+    const GameSet = enum { first_set, second_set };
+    const Systems = struct {
+        fn first(trace: app.ResMut(Trace), local: e.Local(State)) EcsError!void {
+            local.inner.value += 1;
+            trace.inner.push(local.inner.value);
+        }
+        fn second(trace: app.ResMut(Trace), local: e.Local(State)) EcsError!void {
+            local.inner.value += 10;
+            trace.inner.push(local.inner.value);
+        }
+    };
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    try world.addResource(Trace{});
+
+    try world.addSystemWith(Schedule.update, &Systems.first, .{ .sets = .{GameSet.first_set} });
+    try world.addSystemWith(Schedule.update, &Systems.second, .{ .sets = .{GameSet.second_set} });
+    const initial = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    const first_id = initial.systems.items[0].id;
+    const second_id = initial.systems.items[1].id;
+    try world.systems.runPar(Schedule.update, world);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 10 }, (try world.resource(Trace)).values[0..2]);
+
+    world.systems.clear(world.memtator.world());
+    (try world.resource(Trace)).len = 0;
+    try world.addSystemWith(Schedule.update, &Systems.second, .{ .sets = .{GameSet.first_set} });
+    try world.addSystemWith(Schedule.update, &Systems.first, .{ .sets = .{GameSet.first_set} });
+    const reloaded = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    try std.testing.expectEqual(second_id, reloaded.systems.items[0].id);
+    try std.testing.expectEqual(first_id, reloaded.systems.items[1].id);
+    try world.systems.runPar(Schedule.update, world);
+    try std.testing.expectEqualSlices(u32, &.{ 20, 2 }, (try world.resource(Trace)).values[0..2]);
+}
+
+test "set order added after registration holds across repeated runs and condition changes" {
+    const Trace = struct {
+        values: [8]u8 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), value: u8) void {
+            self.values[self.len] = value;
+            self.len += 1;
+        }
+    };
+    const Toggle = struct { enabled: bool = false };
+    const app = App(.{});
+    const Schedule = enum { update };
+    const GameSet = enum { a, b };
+    const Systems = struct {
+        fn a(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(1);
+        }
+        fn b(trace: app.ResMut(Trace)) EcsError!void {
+            trace.inner.push(2);
+        }
+    };
+    const Conditions = struct {
+        fn enabled(world: *app, _: *e.ResourceRegistry(u6)) EcsError!bool {
+            return (try world.resource(Toggle)).enabled;
+        }
+    };
+    const world = try app.init(std.testing.allocator, testIo());
+    defer world.deinit();
+    try world.addResource(Trace{});
+    try world.addResource(Toggle{});
+
+    try world.addSystemWith(Schedule.update, &Systems.a, .{ .sets = .{GameSet.a}, .condition = &Conditions.enabled });
+    try world.addSystemWith(Schedule.update, &Systems.b, .{ .sets = .{GameSet.b} });
+    try world.systems.runPar(Schedule.update, world);
+    try std.testing.expectEqualSlices(u8, &.{2}, (try world.resource(Trace)).values[0..1]);
+
+    (try world.resource(Toggle)).enabled = true;
+    try world.orderSets(Schedule.update, GameSet.a, .before, GameSet.b);
+    for (0..2) |_| {
+        (try world.resource(Trace)).len = 0;
+        try world.systems.runPar(Schedule.update, world);
+        const trace = try world.resource(Trace);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, trace.values[0..trace.len]);
+    }
+}
