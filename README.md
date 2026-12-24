@@ -49,7 +49,8 @@ try app.orderSets(Schedule.update, GameSet.input, .before, GameSet.movement);
 `addSystemWith` also accepts `.condition = &my_condition`. `chainSets` orders a tuple of sets, and `orderSets` accepts
 `.before` or `.after`. A conflicting cycle returns `error.SystemDependencyCycle` when the system or order is registered;
 the error log names the blocked sets and systems. `clear` drops all set membership and order with the systems, so
-register both again after a reload.
+register both again after a reload. `clear` also keeps only live address records and each new address replaces the
+old record for its system ID, so long hot-reload sessions stay bounded.
 
 ## How to run
 

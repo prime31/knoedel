@@ -822,6 +822,7 @@ pub const App = struct {
         systems: std.AutoHashMapUnmanaged(SystemID, OpaqueSystem) = .empty,
         locals: std.AutoHashMapUnmanaged(SystemID, LocalRegistry(DefaultFlagInt)) = .empty,
         system_ids: std.AutoHashMapUnmanaged(usize, SystemIdentity) = .empty,
+        system_addresses: std.AutoHashMapUnmanaged(SystemID, usize) = .empty,
         signature_slots: std.AutoHashMapUnmanaged(u64, SystemID) = .empty,
         schedule_order: std.AutoHashMapUnmanaged(ScheduleID, Schedule) = .empty,
         // --------------------------
@@ -946,10 +947,29 @@ pub const App = struct {
             return .{};
         }
 
-        /// hot-reload teardown: frees systems and schedule order, keeps `locals`, address records and signature
-        /// slots so re-registered functions reattach their locals (`OnEnter` observers, `kn.Local` state) and keep
-        /// their switch IDs.
+        /// hot-reload teardown: frees systems and schedule order, keeps `locals` and signature slots so re-registered
+        /// functions reattach their locals (`OnEnter` observers, `kn.Local` state) and keep their switch IDs. Address
+        /// records are rebuilt from the live systems, so stale addresses from earlier reloads and removed systems
+        /// are dropped and repeated reloads stay bounded.
         pub fn clear(self: *Self, gpa: std.mem.Allocator) void {
+            // Every live system committed one record in both address maps, so the retained capacity already fits the
+            // live set. Rebuilding drops stale records and keeps same-address re-registration working after clear.
+            const live_count = self.systems.count();
+            std.debug.assert(self.system_ids.capacity() >= live_count);
+            std.debug.assert(self.system_addresses.capacity() >= live_count);
+            self.system_ids.clearRetainingCapacity();
+            self.system_addresses.clearRetainingCapacity();
+            var liveIterator = self.systems.iterator();
+            while (liveIterator.next()) |liveEntry| {
+                const id = liveEntry.key_ptr.*;
+                const sys = liveEntry.value_ptr;
+                const address = @intFromPtr(sys.ptr);
+                self.system_ids.putAssumeCapacity(address, .{
+                    .signature_hash = sys.signature_hash,
+                    .id = id,
+                });
+                self.system_addresses.putAssumeCapacity(id, address);
+            }
             var systemDebugIterator = self.systems.iterator();
             while (systemDebugIterator.next()) |systemEntry| {
                 gpa.free(systemEntry.value_ptr.debug);
@@ -989,6 +1009,8 @@ pub const App = struct {
             self.locals = .empty;
             self.system_ids.deinit(gpa);
             self.system_ids = .empty;
+            self.system_addresses.deinit(gpa);
+            self.system_addresses = .empty;
             self.signature_slots.deinit(gpa);
             self.signature_slots = .empty;
         }
@@ -1291,6 +1313,7 @@ pub const App = struct {
             try self.systems.ensureUnusedCapacity(gpa, system_count);
             try self.locals.ensureUnusedCapacity(gpa, system_count);
             try self.system_ids.ensureUnusedCapacity(gpa, system_count);
+            try self.system_addresses.ensureUnusedCapacity(gpa, system_count);
             try self.signature_slots.ensureUnusedCapacity(gpa, system_count);
 
             const info = @typeInfo(@TypeOf(system));
@@ -1813,7 +1836,16 @@ pub const App = struct {
         fn commitSystemIdentities(self: *Self, schedule: *Schedule, old_system_count: usize) void {
             for (schedule.systems.items[old_system_count..]) |entry| {
                 const sys = self.systems.getPtr(entry.id) orelse continue;
-                self.system_ids.putAssumeCapacity(@intFromPtr(sys.ptr), .{
+                const address = @intFromPtr(sys.ptr);
+                if (self.system_addresses.get(entry.id)) |old_address| {
+                    if (old_address != address) {
+                        if (self.system_ids.get(old_address)) |known| {
+                            if (known.id == entry.id) _ = self.system_ids.remove(old_address);
+                        }
+                    }
+                }
+                self.system_addresses.putAssumeCapacity(entry.id, address);
+                self.system_ids.putAssumeCapacity(address, .{
                     .signature_hash = sys.signature_hash,
                     .id = entry.id,
                 });

@@ -1715,18 +1715,74 @@ test "same-signature systems keep IDs and locals across reload at new addresses"
     const initial = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
     const first_id = initial.systems.items[0].id;
     const second_id = initial.systems.items[1].id;
+    const first_addr = @intFromPtr(&Systems.first);
+    const second_addr = @intFromPtr(&Systems.second);
     try std.testing.expect(first_id != second_id);
+    try std.testing.expectEqual(@as(usize, 2), world.systems.system_ids.count());
     try world.systems.run(Schedule.update, world);
     try std.testing.expectEqualSlices(u32, &.{ 1, 10 }, (try world.resource(Trace)).values[0..2]);
 
     world.systems.clear(world.memtator.world());
     (try world.resource(Trace)).len = 0;
+    const first_reloaded_addr = @intFromPtr(&Systems.firstReloaded);
+    const second_reloaded_addr = @intFromPtr(&Systems.secondReloaded);
+    try std.testing.expect(first_reloaded_addr != first_addr);
+    try std.testing.expect(second_reloaded_addr != second_addr);
     try world.addSystem(Schedule.update, .{ &Systems.firstReloaded, &Systems.secondReloaded });
     const reloaded = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
     try std.testing.expectEqual(first_id, reloaded.systems.items[0].id);
     try std.testing.expectEqual(second_id, reloaded.systems.items[1].id);
+    try std.testing.expectEqual(@as(usize, 2), world.systems.system_ids.count());
+    try std.testing.expect(world.systems.system_ids.get(first_addr) == null);
+    try std.testing.expect(world.systems.system_ids.get(second_addr) == null);
     try world.systems.run(Schedule.update, world);
     try std.testing.expectEqualSlices(u32, &.{ 2, 20 }, (try world.resource(Trace)).values[0..2]);
+}
+
+test "stale address records are pruned across reloads and removed systems" {
+    const State = struct { value: u32 = 0 };
+    const app = App;
+    const Schedule = enum { update };
+    const Systems = struct {
+        fn first(local: e.Local(State)) EcsError!void {
+            local.inner.value += 1;
+        }
+        fn firstNext(local: e.Local(State)) EcsError!void {
+            local.inner.value += 2;
+        }
+        fn firstLast(local: e.Local(State)) EcsError!void {
+            local.inner.value += 3;
+        }
+        fn extra() EcsError!void {}
+    };
+    const world = try app.init(std.testing.allocator, testIo(), null);
+    defer world.deinit();
+    const extra_addr = @intFromPtr(&Systems.extra);
+
+    try world.addSystem(Schedule.update, .{ &Systems.first, &Systems.extra });
+    const first_id = world.systems.schedule_order.getPtr(.from(Schedule.update)).?.systems.items[0].id;
+    try std.testing.expectEqual(@as(usize, 2), world.systems.system_ids.count());
+
+    world.systems.clear(world.memtator.world());
+    const addr_a = @intFromPtr(&Systems.first);
+    const addr_b = @intFromPtr(&Systems.firstNext);
+    try std.testing.expect(addr_a != addr_b);
+    try world.addSystem(Schedule.update, &Systems.firstNext);
+    try std.testing.expectEqual(first_id, world.systems.schedule_order.getPtr(.from(Schedule.update)).?.systems.items[0].id);
+    try std.testing.expectEqual(@as(usize, 2), world.systems.system_ids.count());
+    try std.testing.expect(world.systems.system_ids.get(addr_a) == null);
+    try std.testing.expectEqual(first_id, world.systems.system_ids.get(addr_b).?.id);
+
+    world.systems.clear(world.memtator.world());
+    try std.testing.expectEqual(@as(usize, 1), world.systems.system_ids.count());
+    try std.testing.expect(world.systems.system_ids.get(extra_addr) == null);
+    const addr_c = @intFromPtr(&Systems.firstLast);
+    try std.testing.expect(addr_b != addr_c);
+    try world.addSystem(Schedule.update, &Systems.firstLast);
+    try std.testing.expectEqual(first_id, world.systems.schedule_order.getPtr(.from(Schedule.update)).?.systems.items[0].id);
+    try std.testing.expectEqual(@as(usize, 1), world.systems.system_ids.count());
+    try std.testing.expect(world.systems.system_ids.get(addr_b) == null);
+    try std.testing.expectEqual(first_id, world.systems.system_ids.get(addr_c).?.id);
 }
 
 test "an address record never reuses an ID for a different signature" {
