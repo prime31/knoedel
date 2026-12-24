@@ -461,14 +461,26 @@ pub fn JobsPlugin(comptime schedules: anytype) type {
 
         pub fn installSystems(app: *App) !void {
             try app.addSystem(schedules.init, &initSystem);
-            try app.addSystem(schedules.pump, &pumpSystem);
+            if (comptime @hasField(@TypeOf(schedules), "pump_options")) {
+                try app.addSystemWith(schedules.pump, &pumpSystem, schedules.pump_options);
+            } else {
+                try app.addSystem(schedules.pump, &pumpSystem);
+            }
             if (comptime @hasField(@TypeOf(schedules), "shutdown")) {
                 if (@typeInfo(@TypeOf(schedules.shutdown)) == .optional) {
                     if (schedules.shutdown) |shutdown_schedule| {
-                        try app.addSystem(shutdown_schedule, &shutdownSystem);
+                        if (comptime @hasField(@TypeOf(schedules), "shutdown_options")) {
+                            try app.addSystemWith(shutdown_schedule, &shutdownSystem, schedules.shutdown_options);
+                        } else {
+                            try app.addSystem(shutdown_schedule, &shutdownSystem);
+                        }
                     }
                 } else if (@TypeOf(schedules.shutdown) != @TypeOf(null)) {
-                    try app.addSystem(schedules.shutdown, &shutdownSystem);
+                    if (comptime @hasField(@TypeOf(schedules), "shutdown_options")) {
+                        try app.addSystemWith(schedules.shutdown, &shutdownSystem, schedules.shutdown_options);
+                    } else {
+                        try app.addSystem(schedules.shutdown, &shutdownSystem);
+                    }
                 }
             }
         }
@@ -905,6 +917,40 @@ test "JobsPlugin installs resources, runs systems, and shuts down" {
         }
     }.onDone);
     try testing.expectEqual(@as(u32, 5), seen);
+
+    app.run(Schedule.shutdown);
+    try testing.expect(jobs.state == null);
+}
+
+test "JobsPlugin forwards pump and shutdown system options" {
+    const kn = @import("root.zig");
+    const Schedule = enum { init, update, shutdown };
+    const Stage = enum { pump, shutdown };
+    const Plugin = kn.JobsPlugin(.{
+        .init = Schedule.init,
+        .pump = Schedule.update,
+        .shutdown = Schedule.shutdown,
+        .pump_options = .{ .sets = .{Stage.pump} },
+        .shutdown_options = .{ .sets = .{Stage.shutdown} },
+    });
+
+    const app = try kn.App.init(testing.allocator, testing.io, null);
+    defer app.deinit();
+    try app.addPlugin(Plugin);
+    app.run(Schedule.init);
+    const jobs = try app.resource(kn.Jobs);
+    try testing.expect(jobs.state != null);
+
+    var memberships: usize = 0;
+    var schedules = app.systems.schedule_order.iterator();
+    while (schedules.next()) |entry| {
+        for (entry.value_ptr.systems.items) |item| {
+            for (item.sets.items) |set_index| {
+                if (entry.value_ptr.sets.items[set_index].id.type_id == kn.hashType(Stage)) memberships += 1;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), memberships);
 
     app.run(Schedule.shutdown);
     try testing.expect(jobs.state == null);

@@ -821,8 +821,8 @@ pub const App = struct {
         // --------------------------
         systems: std.AutoHashMapUnmanaged(SystemID, OpaqueSystem) = .empty,
         locals: std.AutoHashMapUnmanaged(SystemID, LocalRegistry(DefaultFlagInt)) = .empty,
-        system_ids: std.AutoHashMapUnmanaged(usize, SystemID) = .empty,
-        signature_history: std.AutoHashMapUnmanaged(u32, SignatureHistory) = .empty,
+        system_ids: std.AutoHashMapUnmanaged(usize, SystemIdentity) = .empty,
+        signature_slots: std.AutoHashMapUnmanaged(u64, SystemID) = .empty,
         schedule_order: std.AutoHashMapUnmanaged(ScheduleID, Schedule) = .empty,
         // --------------------------
 
@@ -908,10 +908,15 @@ pub const App = struct {
             sets: std.ArrayList(SetIndex) = .empty,
         };
 
-        const SignatureHistory = struct {
-            first_address: usize,
-            first_id: SystemID,
-            multiple: bool = false,
+        const SystemIdentity = struct {
+            signature_hash: u32,
+            id: SystemID,
+        };
+
+        const SystemIDAssignment = struct {
+            id: SystemID,
+            slot: u32 = 0,
+            fresh_slot: bool = false,
         };
 
         /// a system's mem representation
@@ -921,6 +926,8 @@ pub const App = struct {
             run: SystemRegistry.SystemFn,
             condition: ?SystemRegistry.ConditionFn = null,
             signature_hash: u32,
+            identity_slot: u32 = 0,
+            fresh_identity_slot: bool = false,
             debug: []u8,
             run_time_ns: i128 = 0,
             batch_id: usize = 0,
@@ -939,9 +946,9 @@ pub const App = struct {
             return .{};
         }
 
-        /// hot-reload teardown: frees systems and schedule order, keeps `locals` and
-        /// system identities so re-registered functions reattach their locals
-        /// (`OnEnter` observers, `kn.Local` state) and keep their switch IDs.
+        /// hot-reload teardown: frees systems and schedule order, keeps `locals`, address records and signature
+        /// slots so re-registered functions reattach their locals (`OnEnter` observers, `kn.Local` state) and keep
+        /// their switch IDs.
         pub fn clear(self: *Self, gpa: std.mem.Allocator) void {
             var systemDebugIterator = self.systems.iterator();
             while (systemDebugIterator.next()) |systemEntry| {
@@ -982,8 +989,8 @@ pub const App = struct {
             self.locals = .empty;
             self.system_ids.deinit(gpa);
             self.system_ids = .empty;
-            self.signature_history.deinit(gpa);
-            self.signature_history = .empty;
+            self.signature_slots.deinit(gpa);
+            self.signature_slots = .empty;
         }
 
         pub fn getScheduleTime(self: *SystemRegistry, schedule: anytype) i128 {
@@ -1284,7 +1291,7 @@ pub const App = struct {
             try self.systems.ensureUnusedCapacity(gpa, system_count);
             try self.locals.ensureUnusedCapacity(gpa, system_count);
             try self.system_ids.ensureUnusedCapacity(gpa, system_count);
-            try self.signature_history.ensureUnusedCapacity(gpa, system_count);
+            try self.signature_slots.ensureUnusedCapacity(gpa, system_count);
 
             const info = @typeInfo(@TypeOf(system));
             switch (info) {
@@ -1322,7 +1329,7 @@ pub const App = struct {
                 },
             }
 
-            try validateSchedule(schedule_ptr, gpa);
+            try validateSchedule(self, schedule_ptr, gpa);
             self.commitSystemIdentities(schedule_ptr, old_system_count);
 
             for (schedule_ptr.systems.items[old_system_count..]) |entry| {
@@ -1343,7 +1350,7 @@ pub const App = struct {
             return self.addInternal(gpa, app, schedule, system, condition_fn, @as([0]SetID, .{}), @as([0][]const u8, .{}));
         }
 
-        fn validateSchedule(schedule: *const Schedule, gpa: std.mem.Allocator) EcsError!void {
+        fn validateSchedule(self: *const Self, schedule: *const Schedule, gpa: std.mem.Allocator) EcsError!void {
             const system_count = schedule.systems.items.len;
             const set_count = schedule.sets.items.len;
             const node_count = system_count + 2 * set_count;
@@ -1409,7 +1416,41 @@ pub const App = struct {
                     }
                 }
             }
-            if (processed != node_count) return EcsError.SystemDependencyCycle;
+            if (processed != node_count) {
+                self.logDependencyCycle(schedule, pending);
+                return EcsError.SystemDependencyCycle;
+            }
+        }
+
+        /// Reports the sets and systems the validator could not reach. A blocked node is either part of a cycle or
+        /// waits on one, so the set names point at the order edges that need attention.
+        fn logDependencyCycle(self: *const Self, schedule: *const Schedule, pending: []const usize) void {
+            const system_count = schedule.systems.items.len;
+            var blocked_sets: usize = 0;
+            var blocked_systems: usize = 0;
+            for (schedule.sets.items, 0..) |_, set_index| {
+                const start = system_count + 2 * set_index;
+                if (pending[start] > 0 or pending[start + 1] > 0) blocked_sets += 1;
+            }
+            for (schedule.systems.items) |entry| {
+                if (pending[entry.index] > 0) blocked_systems += 1;
+            }
+            std.log.scoped(.knoedel).warn(
+                "system dependency cycle: {d} set(s) and {d} system(s) are blocked",
+                .{ blocked_sets, blocked_systems },
+            );
+            for (schedule.sets.items, 0..) |set_entry, set_index| {
+                const start = system_count + 2 * set_index;
+                if (pending[start] > 0 or pending[start + 1] > 0) {
+                    std.log.scoped(.knoedel).warn("  blocked set `{s}`", .{set_entry.debug});
+                }
+            }
+            for (schedule.systems.items) |entry| {
+                if (pending[entry.index] > 0) {
+                    const name = if (self.systems.get(entry.id)) |sys| sys.debug else "unknown";
+                    std.log.scoped(.knoedel).warn("  blocked system `{s}`", .{name});
+                }
+            }
         }
 
         fn decrementAndQueue(pending: []usize, queue: *std.ArrayList(usize), node: usize) void {
@@ -1426,7 +1467,13 @@ pub const App = struct {
         ) EcsError!void {
             if (edges.len == 0) return;
             for (edges) |edge| {
-                if (SetID.eql(edge.before, edge.after)) return EcsError.SystemDependencyCycle;
+                if (SetID.eql(edge.before, edge.after)) {
+                    std.log.scoped(.knoedel).warn(
+                        "system dependency cycle: set `{s}` cannot be ordered before itself",
+                        .{edge.before_debug},
+                    );
+                    return EcsError.SystemDependencyCycle;
+                }
             }
 
             const schedule_key = ScheduleID.from(schedule);
@@ -1470,7 +1517,7 @@ pub const App = struct {
                 added_sources.appendAssumeCapacity(before);
             }
 
-            try validateSchedule(schedule_ptr, gpa);
+            try validateSchedule(self, schedule_ptr, gpa);
         }
 
         pub fn orderSets(
@@ -1707,42 +1754,74 @@ pub const App = struct {
             if (self.systems.contains(id)) return true;
             var known_iter = self.system_ids.valueIterator();
             while (known_iter.next()) |known| {
-                if (known.* == id) return true;
+                if (known.id == id) return true;
+            }
+            var slot_iter = self.signature_slots.valueIterator();
+            while (slot_iter.next()) |slot_id| {
+                if (slot_id.* == id) return true;
             }
             return false;
         }
 
-        fn deriveSystemID(self: *const Self, signature_hash: u32, address: usize) SystemID {
-            const address64: u64 = @intCast(address);
-            const folded: u32 = @truncate(address64 ^ (address64 >> 32));
+        fn signatureSlotKey(signature_hash: u32, slot: u32) u64 {
+            return (@as(u64, signature_hash) << 32) | slot;
+        }
+
+        fn liveSignatureCount(self: *const Self, signature_hash: u32) u32 {
+            var count: u32 = 0;
+            var iter = self.systems.valueIterator();
+            while (iter.next()) |sys| {
+                if (sys.signature_hash == signature_hash) count += 1;
+            }
+            return count;
+        }
+
+        fn deriveSystemID(self: *const Self, signature_hash: u32, slot: u32) SystemID {
             var probe: u32 = 0;
             while (true) : (probe += 1) {
-                const candidate: SystemID = signature_hash +% folded +% probe *% 0x9e3779b1;
+                const candidate: SystemID = signature_hash +% (slot +% 1) *% 0x9e3779b1 +% probe *% 0x85ebca6b;
                 if (candidate != signature_hash and !self.isKnownSystemID(candidate)) return candidate;
+            }
+        }
+
+        /// Picks an ID for a system before the graph validates. A known address with the same signature keeps its
+        /// ID, so a reordered registration stays attached to its locals. A new address takes the next free slot of
+        /// its signature in registration order, so a reload at new addresses keeps the group's IDs. The caller
+        /// commits address records and new slots only after validation succeeds.
+        fn assignSystemID(self: *const Self, signature_hash: u32, address: usize) SystemIDAssignment {
+            if (self.system_ids.get(address)) |known| {
+                if (known.signature_hash == signature_hash and !self.systems.contains(known.id)) {
+                    return .{ .id = known.id };
+                }
+            }
+
+            var slot = self.liveSignatureCount(signature_hash);
+            while (true) : (slot += 1) {
+                const key = signatureSlotKey(signature_hash, slot);
+                if (self.signature_slots.get(key)) |existing| {
+                    if (!self.systems.contains(existing)) return .{ .id = existing, .slot = slot };
+                    continue;
+                }
+                const id = if (slot == 0 and !self.isKnownSystemID(signature_hash))
+                    signature_hash
+                else
+                    self.deriveSystemID(signature_hash, slot);
+                return .{ .id = id, .slot = slot, .fresh_slot = true };
             }
         }
 
         fn commitSystemIdentities(self: *Self, schedule: *Schedule, old_system_count: usize) void {
             for (schedule.systems.items[old_system_count..]) |entry| {
                 const sys = self.systems.getPtr(entry.id) orelse continue;
-                const address = @intFromPtr(sys.ptr);
-                if (self.system_ids.getPtr(address)) |known_id| {
-                    known_id.* = entry.id;
-                } else {
-                    self.system_ids.putAssumeCapacity(address, entry.id);
-                }
-
-                if (self.signature_history.getPtr(sys.signature_hash)) |history| {
-                    if (entry.id == history.first_id) {
-                        history.first_address = address;
-                    } else if (address != history.first_address) {
-                        history.multiple = true;
-                    }
-                } else {
-                    self.signature_history.putAssumeCapacity(sys.signature_hash, .{
-                        .first_address = address,
-                        .first_id = entry.id,
-                    });
+                self.system_ids.putAssumeCapacity(@intFromPtr(sys.ptr), .{
+                    .signature_hash = sys.signature_hash,
+                    .id = entry.id,
+                });
+                if (sys.fresh_identity_slot) {
+                    self.signature_slots.putAssumeCapacity(
+                        signatureSlotKey(sys.signature_hash, sys.identity_slot),
+                        entry.id,
+                    );
                 }
             }
         }
@@ -1770,26 +1849,11 @@ pub const App = struct {
                 }
             }
 
-            // A function keeps its identity across clear/reload. Unique signatures keep their stable signature
-            // hash; additional same-signature functions use a pointer-derived ID and probe past known IDs.
+            // A function keeps its identity across clear and reload. Address records preserve IDs across a reorder;
+            // signature slots preserve them across a reload at new addresses. See `assignSystemID`.
             const address = @intFromPtr(func_ptr);
-            var hash: SystemID = undefined;
-            if (self.system_ids.get(address)) |known_id| {
-                hash = known_id;
-            } else if (self.signature_history.get(signature_hash)) |history| {
-                if (address == history.first_address) {
-                    hash = history.first_id;
-                } else if (!history.multiple and !self.systems.contains(history.first_id)) {
-                    hash = history.first_id; // reloaded unique function at a new address
-                } else {
-                    hash = self.deriveSystemID(signature_hash, address);
-                }
-            } else {
-                hash = if (!self.isKnownSystemID(signature_hash))
-                    signature_hash
-                else
-                    self.deriveSystemID(signature_hash, address);
-            }
+            const assignment = self.assignSystemID(signature_hash, address);
+            const hash = assignment.id;
 
             const fnType = @typeInfo(@TypeOf(func)).pointer.child;
             const info = @typeInfo(fnType);
@@ -1823,6 +1887,8 @@ pub const App = struct {
                 .access = access,
                 .condition = condition_fn,
                 .signature_hash = signature_hash,
+                .identity_slot = assignment.slot,
+                .fresh_identity_slot = assignment.fresh_slot,
                 .debug = debug,
                 .last_run_tick = app.world_tick -% 0x7fffffff,
                 .run = (struct {

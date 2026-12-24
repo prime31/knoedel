@@ -47,7 +47,9 @@ try app.orderSets(Schedule.update, GameSet.input, .before, GameSet.movement);
 ```
 
 `addSystemWith` also accepts `.condition = &my_condition`. `chainSets` orders a tuple of sets, and `orderSets` accepts
-`.before` or `.after`. A conflicting cycle returns `error.SystemDependencyCycle` when the system or order is registered.
+`.before` or `.after`. A conflicting cycle returns `error.SystemDependencyCycle` when the system or order is registered;
+the error log names the blocked sets and systems. `clear` drops all set membership and order with the systems, so
+register both again after a reload.
 
 ## How to run
 
@@ -384,7 +386,8 @@ const LoadChunk = struct {
     }
 };
 
-// Install once with your schedule enum:
+// Install once with your schedule enum. `.pump_options` and `.shutdown_options` are optional system options, such as
+// `.sets`, for placing those two systems in schedule stages.
 try app.addPlugin(kn.JobsPlugin(.{
     .init = Schedule.init,
     .pump = Schedule.update,

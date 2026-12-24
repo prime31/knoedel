@@ -1677,6 +1677,88 @@ test "same-signature systems keep locals and IDs attached across clear and reord
     try std.testing.expectEqualSlices(u32, &.{ 20, 2 }, (try world.resource(Trace)).values[0..2]);
 }
 
+test "same-signature systems keep IDs and locals across reload at new addresses" {
+    const Trace = struct {
+        values: [8]u32 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), value: u32) void {
+            self.values[self.len] = value;
+            self.len += 1;
+        }
+    };
+    const State = struct { value: u32 = 0 };
+    const app = App;
+    const Schedule = enum { update };
+    const Systems = struct {
+        fn first(trace: app.ResMut(Trace), local: e.Local(State)) EcsError!void {
+            local.inner.value += 1;
+            trace.inner.push(local.inner.value);
+        }
+        fn second(trace: app.ResMut(Trace), local: e.Local(State)) EcsError!void {
+            local.inner.value += 10;
+            trace.inner.push(local.inner.value);
+        }
+        fn firstReloaded(trace: app.ResMut(Trace), local: e.Local(State)) EcsError!void {
+            local.inner.value += 1;
+            trace.inner.push(local.inner.value);
+        }
+        fn secondReloaded(trace: app.ResMut(Trace), local: e.Local(State)) EcsError!void {
+            local.inner.value += 10;
+            trace.inner.push(local.inner.value);
+        }
+    };
+    const world = try app.init(std.testing.allocator, testIo(), null);
+    defer world.deinit();
+    try world.addResource(Trace{});
+
+    try world.addSystem(Schedule.update, .{ &Systems.first, &Systems.second });
+    const initial = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    const first_id = initial.systems.items[0].id;
+    const second_id = initial.systems.items[1].id;
+    try std.testing.expect(first_id != second_id);
+    try world.systems.run(Schedule.update, world);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 10 }, (try world.resource(Trace)).values[0..2]);
+
+    world.systems.clear(world.memtator.world());
+    (try world.resource(Trace)).len = 0;
+    try world.addSystem(Schedule.update, .{ &Systems.firstReloaded, &Systems.secondReloaded });
+    const reloaded = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    try std.testing.expectEqual(first_id, reloaded.systems.items[0].id);
+    try std.testing.expectEqual(second_id, reloaded.systems.items[1].id);
+    try world.systems.run(Schedule.update, world);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 20 }, (try world.resource(Trace)).values[0..2]);
+}
+
+test "an address record never reuses an ID for a different signature" {
+    const app = App;
+    const Schedule = enum { update };
+    const Systems = struct {
+        fn first() EcsError!void {}
+        fn second(_: app.Commands) EcsError!void {}
+    };
+    const world = try app.init(std.testing.allocator, testIo(), null);
+    defer world.deinit();
+
+    const first_addr = @intFromPtr(&Systems.first);
+    try world.addSystem(Schedule.update, &Systems.first);
+    const first_record = world.systems.system_ids.get(first_addr).?;
+    world.systems.clear(world.memtator.world());
+
+    const second_addr = @intFromPtr(&Systems.second);
+    try world.systems.system_ids.put(world.memtator.world(), second_addr, .{
+        .signature_hash = first_record.signature_hash,
+        .id = 0xdeadbeef,
+    });
+    try world.addSystem(Schedule.update, &Systems.second);
+    const schedule = world.systems.schedule_order.getPtr(.from(Schedule.update)).?;
+    const second_id = schedule.systems.items[0].id;
+    try std.testing.expect(second_id != 0xdeadbeef);
+    try std.testing.expect(second_id != first_record.id);
+    const second_record = world.systems.system_ids.get(second_addr).?;
+    try std.testing.expect(second_record.signature_hash != first_record.signature_hash);
+    try std.testing.expectEqual(second_id, second_record.id);
+}
+
 test "set order added after registration holds across repeated runs and condition changes" {
     const Trace = struct {
         values: [8]u8 = undefined,
