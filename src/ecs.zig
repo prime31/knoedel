@@ -2541,6 +2541,22 @@ pub const App = struct {
         };
     }
 
+    /// Gives the entity what `C` lists as `Required` and it does not have yet. What it already has keeps its value.
+    fn addMissingRequired(world: *World, entity: Entity, comptime C: type) !void {
+        if (@hasDecl(C, "Required")) {
+            inline for (C.Required) |required| {
+                const R = @TypeOf(required);
+                switch (@typeInfo(R)) {
+                    .@"struct", .@"enum", .@"union" => {},
+                    else => |ty| @compileError("Required Component must be struct or enum, found " ++ @tagName(ty)),
+                }
+                if (world.components.getSingle(entity, R) == null) {
+                    try world.components.add(world.memtator.world(), world.world_tick, entity, required);
+                }
+            }
+        }
+    }
+
     fn insertCommand(allocator: std.mem.Allocator, entity: Entity, bundle: anytype) EcsError!Command {
         switch (@typeInfo(@TypeOf(bundle))) {
             .@"struct", .@"enum", .@"union" => {},
@@ -2573,9 +2589,7 @@ pub const App = struct {
 
                         const flag = world.components.component_flags.getFlag(@TypeOf(bundle));
                         try world.hooks.runAddedHook(flag, &args.bundle, args.ent, world);
-                        if (@hasDecl(ArgType, "Required")) {
-                            try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, ArgType.Required);
-                        }
+                        try addMissingRequired(world, args.ent, ArgType);
                         try world.components.add(world.memtator.world(), world.world_tick, args.ent, args.bundle);
                         return;
                     }
@@ -2599,22 +2613,7 @@ pub const App = struct {
                             try world.hooks.runAddedHook(flag, &args.bundle[i], args.ent, world);
                         }
 
-                        // required comps
-                        if (@hasDecl(CompType, "Required")) {
-                            inline for (CompType.Required) |req| {
-                                const ReqType = @TypeOf(req);
-                                const ReqInfo = @typeInfo(ReqType);
-
-                                switch (ReqInfo) {
-                                    .@"struct" => {},
-                                    .@"enum" => {},
-                                    .@"union" => {},
-                                    else => |ty| @compileError("Required Component must be struct or enum, found " ++ @tagName(ty)),
-                                }
-                            }
-
-                            try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, CompType.Required);
-                        }
+                        try addMissingRequired(world, args.ent, CompType);
                     }
 
                     try world.components.addBundle(world.memtator.world(), world.world_tick, args.ent, args.bundle);

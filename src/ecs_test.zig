@@ -1870,3 +1870,23 @@ test "App.init accepts optional max_frame_mem" {
     defer default_world.deinit();
     try std.testing.expectEqual(e.default_max_frame_mem, default_world.memtator.frame_sector.len);
 }
+
+test "a required component is added only to an entity that lacks it" {
+    const Dependency = struct { n: u32 = 1 };
+    const Value = struct {
+        pub const Required = .{Dependency{}};
+    };
+    const world = try App.init(std.testing.allocator, testIo(), null);
+    defer world.deinit();
+    const commands = world.getCommands();
+    const inserted = try commands.spawn(.{Dependency{ .n = 42 }});
+    const bundled = try commands.spawn(.{Dependency{ .n = 42 }});
+    const bare = commands.spawnEmpty();
+    try commands.insert(inserted, Value{});
+    try commands.insert(bundled, .{Value{}});
+    try commands.insert(bare, Value{});
+    world.flushCommands();
+    try std.testing.expectEqual(@as(u32, 42), world.components.getSingle(inserted, Dependency).?.n);
+    try std.testing.expectEqual(@as(u32, 42), world.components.getSingle(bundled, Dependency).?.n);
+    try std.testing.expectEqual(@as(u32, 1), world.components.getSingle(bare, Dependency).?.n);
+}
