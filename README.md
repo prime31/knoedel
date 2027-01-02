@@ -306,7 +306,8 @@ fn my_system(
 # Extensions
 
 Following the provided plugin API you can build any Extension. Just like in Bevy, most features can be build with the plugin system.
-The `State` and `Event` Extension act as an example and are separated from the core in under ~100 lines.
+The `State` Extension acts as an example and is separated from the core in under ~100 lines. Events are registered
+with `app.addEvent`, as the app ages them.
 
 ## State Extension
 
@@ -341,7 +342,8 @@ pub fn my_system(
 
 ## Event Extension
 
-Event Reader and Writer, just like in bevy! Currently events use 2 swap buffers. Meaning your systems reads the event of the last frame.
+Event Reader and Writer, just like in bevy! A system sends an event, and every system that runs after it gets it once:
+in the same schedule, in another one, or frames later when it did not run in between.
 
 ```zig
 pub const MyEvent = struct{
@@ -349,11 +351,10 @@ pub const MyEvent = struct{
     somevalue: f32,
 };
 
-pub fn plugin(world: *kn.App) !void {
-    // add the event plugin with a schedule on which events are processed
-    try app.addPlugin(kn.EventPlugin(MyEvent, Schedule.cleanup));
+pub fn plugin(app: *kn.App) !void {
+    // registers the event type, does nothing when it is registered already
+    try app.addEvent(MyEvent);
 }
-
 
 // send a event
 pub fn send_event_system(
@@ -369,11 +370,27 @@ pub fn send_event_system(
 pub fn read_event_system(
     reader: kn.EventReader(MyEvent),
 ) !void{
-    for (reader.queue) |event|{
+    while (reader.next()) |event|{
         ...
     }
 }
+
+// once a frame, after the schedules ran
+app.ageEvents();
 ```
+
+- All events of a type are in one `EventStore`, in the order they were sent. Each system that reads has a cursor of
+  its own in its locals, so a reader gets every event exactly once, whenever it runs. `reader.clear()` skips what it
+  has not read. Two readers of one type in the same system share the cursor.
+- `app.ageEvents()` drops the events that were already there at the call before. An event is so kept through at least
+  one whole span between two calls, and a system that runs once in each span misses none. Call it once a frame, or
+  less often when some schedules do not run in every frame. A system that runs for the first time, or that did not
+  run for longer than events are kept, goes on with the oldest that is still there.
+- A writer has write access to the store and a reader read access, so `runPar` runs readers side by side and a writer
+  apart from them.
+- Outside of systems `app.events(MyEvent)` gives the store: `send(gpa, event)` with the world allocator, `list.items`
+  to look at what is kept, and `clear()` to drop all of it.
+
 
 ## Jobs system
 

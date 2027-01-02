@@ -2,6 +2,7 @@ const std = @import("std");
 const e = @import("ecs.zig");
 
 test {
+    _ = @import("events.zig");
     _ = @import("jobs.zig");
 }
 

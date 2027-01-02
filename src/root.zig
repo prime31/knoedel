@@ -41,7 +41,6 @@ pub const Access = ecs.Access(ecs.FlagInt);
 pub const World = ecs.WorldAccess;
 
 // Event Extension
-pub const EventPlugin = ev.EventStorePlugin;
 pub const EventStore = ev.EventStore;
 pub const EventReader = ev.EventReader;
 pub const EventWriter = ev.EventWriter;

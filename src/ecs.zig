@@ -10,6 +10,7 @@ const cprint = std.fmt.comptimePrint;
 const json_codec = @import("json_codec.zig");
 const relationships = @import("relationships.zig");
 const entity_refs = @import("entity_refs.zig");
+const ev = @import("events.zig");
 
 pub const MB: usize = 1024 * 1024;
 pub const GB: usize = MB * 1024;
@@ -148,6 +149,8 @@ pub const App = struct {
     relations: relationships.Registry = .{},
     stable_entities: entity_refs.StableEntities = .{},
     editor_components: std.ArrayList(EditorComponent) = .empty,
+    /// One `EventStore(T).ageIn` for each event type of `addEvent`, which `ageEvents` calls.
+    event_agers: std.ArrayList(*const fn (*App) void) = .empty,
     world_tick: u32 = 0,
     io: std.Io,
     // ---------------------------------------
@@ -193,6 +196,7 @@ pub const App = struct {
         self.relations.deinit(gpa);
         self.stable_entities.deinit(gpa);
         self.editor_components.deinit(gpa);
+        self.event_agers.deinit(gpa);
         self.components.releaseAllComponentRegistryMemory(gpa);
         self.resources.deinit(gpa);
         self.systems.releaseAllSystemRegistryMemory(gpa);
@@ -255,6 +259,29 @@ pub const App = struct {
     /// does not overwrite existing resource
     pub fn tryAddResource(self: *World, res: anytype) !void {
         try self.resources.tryRegister(self.memtator.world(), res);
+    }
+
+    /// Registers events of type `T` for `EventWriter(T)` and `EventReader(T)`: their `EventStore(T)` as a resource,
+    /// and its ageing for `ageEvents`. Does nothing when the type is registered already.
+    pub fn addEvent(self: *World, comptime T: type) !void {
+        const Store = ev.EventStore(T);
+        if (self.resources.get(Store) != null) return;
+        const gpa = self.memtator.world();
+        try self.event_agers.ensureUnusedCapacity(gpa, 1);
+        try self.addResource(Store{});
+        self.event_agers.appendAssumeCapacity(&Store.ageIn);
+    }
+
+    /// The store of an event type, to send from outside a system and to look at what is kept.
+    pub fn events(self: *const World, comptime T: type) EcsError!*ev.EventStore(T) {
+        return self.resource(ev.EventStore(T));
+    }
+
+    /// Ages every registered event type: drops the events that were there at the call before, and keeps the ones sent
+    /// since for one more. Whoever drives the schedules calls it once every span in which each system that reads
+    /// events ran, a frame as a rule, so that every reader gets every event.
+    pub fn ageEvents(self: *World) void {
+        for (self.event_agers.items) |age| age(self);
     }
 
     pub fn addOnDespawnHook(
